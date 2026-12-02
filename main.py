@@ -28,7 +28,7 @@ OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
 ALLOWED_TELEGRAM_ID = int(os.environ["ALLOWED_TELEGRAM_ID"])
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "openrouter/free")
+DEFAULT_MODEL = (os.getenv("DEFAULT_MODEL") or "openrouter/free").strip() or "openrouter/free"
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").rstrip("/")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
@@ -74,7 +74,7 @@ def ensure_user(user_id: int) -> None:
 
     dialogs[user_id] = {"Диалог 1": []}
     active_dialog[user_id] = "Диалог 1"
-    selected_model[user_id] = DEFAULT_MODEL
+    selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
 
 
 def model_title(model_id: str) -> str:
