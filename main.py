@@ -1,3 +1,4 @@
+import base64
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -34,6 +35,8 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
+STT_MODEL = (os.getenv("STT_MODEL") or "openai/whisper-large-v3-turbo").strip()
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "3000"))
 
@@ -149,7 +152,10 @@ def main_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="🧠 Модель"),
                 KeyboardButton(text="🧹 Очистить диалог"),
             ],
-            [KeyboardButton(text="ℹ️ Статус")],
+            [
+                KeyboardButton(text="🎙 Голосовые нейронки"),
+                KeyboardButton(text="ℹ️ Статус"),
+            ],
         ],
         resize_keyboard=True,
     )
@@ -246,6 +252,98 @@ async def ask_openrouter(messages: List[dict], model: str) -> str:
     if not content:
         raise RuntimeError("OpenRouter вернул пустой ответ")
     return content
+
+
+async def transcribe_voice(file_id: str) -> tuple[str, float | None]:
+    telegram_file = await bot.get_file(file_id)
+    if not telegram_file.file_path:
+        raise RuntimeError("Telegram не вернул путь к голосовому файлу")
+
+    telegram_file_url = (
+        f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/"
+        f"{telegram_file.file_path}"
+    )
+
+    async with httpx.AsyncClient(timeout=90) as client:
+        audio_response = await client.get(telegram_file_url)
+        audio_response.raise_for_status()
+
+        audio_b64 = base64.b64encode(audio_response.content).decode("ascii")
+        payload = {
+            "model": STT_MODEL,
+            "input_audio": {
+                "data": audio_b64,
+                "format": "ogg",
+            },
+        }
+        headers = {
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "X-Title": "IvanFxckenBot",
+        }
+        response = await client.post(
+            OPENROUTER_TRANSCRIPTION_URL,
+            json=payload,
+            headers=headers,
+        )
+
+    if response.status_code >= 400:
+        try:
+            error_data = response.json()
+            detail = (
+                error_data.get("error", {}).get("message")
+                or error_data.get("message")
+                or response.text
+            )
+        except Exception:
+            detail = response.text
+
+        logger.error(
+            "OpenRouter transcription error %s: %s",
+            response.status_code,
+            detail,
+        )
+        raise RuntimeError(
+            f"Транскрипция OpenRouter: {response.status_code} — {detail[:500]}"
+        )
+
+    data = response.json()
+    transcript = (data.get("text") or "").strip()
+    if not transcript:
+        raise RuntimeError("Не удалось распознать речь")
+
+    usage = data.get("usage") or {}
+    cost = usage.get("cost")
+    try:
+        cost = float(cost) if cost is not None else None
+    except (TypeError, ValueError):
+        cost = None
+
+    return transcript, cost
+
+
+async def process_prompt(message: Message, user_id: int, text: str) -> None:
+    name = active_dialog[user_id]
+    history = dialogs[user_id][name]
+    history.append({"role": "user", "content": text})
+    history[:] = history[-MAX_HISTORY_MESSAGES:]
+
+    status = await message.answer("Думаю…")
+
+    try:
+        answer = await ask_openrouter(history, selected_model[user_id])
+    except Exception as exc:
+        logger.exception("AI request failed")
+        if history and history[-1].get("role") == "user":
+            history.pop()
+        await status.edit_text(f"Ошибка запроса: {exc}")
+        return
+
+    history.append({"role": "assistant", "content": answer})
+    history[:] = history[-MAX_HISTORY_MESSAGES:]
+
+    await status.delete()
+    await send_long(message, answer)
 
 
 async def send_long(message: Message, text: str) -> None:
@@ -443,6 +541,49 @@ async def clear_dialog_handler(message: Message) -> None:
     await message.answer(f"{name} очищен.")
 
 
+@router.message(F.text == "🎙 Голосовые нейронки")
+async def voice_info_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    await message.answer(
+        "🎙 Голосовые нейронки включены всегда.\n\n"
+        "Просто отправь голосовое сообщение. Я распознаю речь, "
+        "покажу получившийся текст и передам его выбранной нейросети "
+        "как обычный запрос в текущем диалоге."
+    )
+
+
+@router.message(F.voice)
+async def voice_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    status = await message.answer("🎙 Распознаю голос…")
+
+    try:
+        transcript, transcription_cost = await transcribe_voice(message.voice.file_id)
+    except Exception as exc:
+        logger.exception("Voice transcription failed")
+        await status.edit_text(f"Ошибка распознавания голосового: {exc}")
+        return
+
+    cost_suffix = (
+        f"\n💰 Транскрипция: ${transcription_cost:.6f}"
+        if transcription_cost is not None
+        else ""
+    )
+    await status.edit_text(
+        f"🎙 Распознано:\n{transcript}{cost_suffix}"
+    )
+
+    await process_prompt(message, user_id, transcript)
+
+
 @router.message(F.text)
 async def chat_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -454,27 +595,7 @@ async def chat_handler(message: Message) -> None:
     if not text:
         return
 
-    name = active_dialog[user_id]
-    history = dialogs[user_id][name]
-    history.append({"role": "user", "content": text})
-    history[:] = history[-MAX_HISTORY_MESSAGES:]
-
-    status = await message.answer("Думаю…")
-
-    try:
-        answer = await ask_openrouter(history, selected_model[user_id])
-    except Exception as exc:
-        logger.exception("AI request failed")
-        if history and history[-1].get("role") == "user":
-            history.pop()
-        await status.edit_text(f"Ошибка запроса: {exc}")
-        return
-
-    history.append({"role": "assistant", "content": answer})
-    history[:] = history[-MAX_HISTORY_MESSAGES:]
-
-    await status.delete()
-    await send_long(message, answer)
+    await process_prompt(message, user_id, text)
 
 
 @router.message()
@@ -483,7 +604,7 @@ async def unsupported_handler(message: Message) -> None:
     if not is_allowed(user_id):
         return
     await message.answer(
-        "Пока первая версия принимает только текст. "
+        "Сейчас поддерживаются текстовые и голосовые сообщения. "
         "Файлы, изображения и постоянную память добавим следующим этапом."
     )
 
