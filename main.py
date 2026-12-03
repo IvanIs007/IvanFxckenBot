@@ -1128,6 +1128,141 @@ async def send_long(message: Message, text: str) -> None:
         await message.answer(text[start : start + chunk_size])
 
 
+
+def video_estimated_cost(model_key: str, duration: int) -> float:
+    return VIDEO_MODELS[model_key]["price_per_second"] * duration
+
+
+async def submit_video_job(model_key: str, duration: int, prompt: str) -> dict:
+    item = VIDEO_MODELS[model_key]
+    payload = {
+        "model": item["model"],
+        "prompt": prompt,
+        "duration": duration,
+        "resolution": item["resolution"],
+        "aspect_ratio": item["aspect_ratio"],
+        "generate_audio": item["generate_audio"],
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "X-Title": "IvanFxckenBot",
+    }
+
+    async with httpx.AsyncClient(timeout=90, follow_redirects=True) as client:
+        response = await client.post(OPENROUTER_VIDEOS_URL, json=payload, headers=headers)
+
+    if response.status_code >= 400:
+        try:
+            data = response.json()
+            detail = (
+                data.get("error", {}).get("message")
+                or data.get("message")
+                or response.text
+            )
+        except Exception:
+            detail = response.text
+        raise RuntimeError(f"OpenRouter Video: {response.status_code} — {detail[:500]}")
+
+    return response.json()
+
+
+async def wait_video_job(polling_url: str, timeout_seconds: int = 900) -> dict:
+    if polling_url.startswith("/"):
+        polling_url = "https://openrouter.ai" + polling_url
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "X-Title": "IvanFxckenBot",
+    }
+
+    elapsed = 0
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        while elapsed < timeout_seconds:
+            response = await client.get(polling_url, headers=headers)
+            if response.status_code >= 400:
+                raise RuntimeError(f"Проверка видео: HTTP {response.status_code}")
+
+            data = response.json()
+            status = str(data.get("status") or "").lower()
+
+            if status in {"completed", "succeeded", "success"}:
+                return data
+            if status in {"failed", "error", "cancelled", "canceled"}:
+                detail = data.get("error") or "генерация завершилась ошибкой"
+                raise RuntimeError(str(detail))
+
+            await asyncio.sleep(5)
+            elapsed += 5
+
+    raise RuntimeError("Генерация видео превысила лимит ожидания 15 минут")
+
+
+async def generate_video_and_send(message: Message, user_id: int, draft: dict) -> None:
+    model_key = draft["model_key"]
+    item = VIDEO_MODELS[model_key]
+    duration = int(draft["duration"])
+    prompt = draft["prompt"]
+    estimate = video_estimated_cost(model_key, duration)
+
+    status_msg = await message.answer(
+        f"🎬 Генерирую {duration} сек через {item['title']}…\n"
+        f"Оценка до запуска: ≈ ${estimate:.2f}"
+    )
+
+    try:
+        submitted = await submit_video_job(model_key, duration, prompt)
+        polling_url = submitted.get("polling_url")
+        if not polling_url:
+            raise RuntimeError("OpenRouter не вернул polling_url")
+
+        result = await wait_video_job(polling_url)
+        urls = result.get("unsigned_urls") or []
+        if not urls and result.get("url"):
+            urls = [result["url"]]
+        if not urls:
+            raise RuntimeError("OpenRouter завершил job, но не вернул ссылку на видео")
+
+        video_url = urls[0]
+        async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+            response = await client.get(video_url)
+            response.raise_for_status()
+
+        video_bytes = response.content
+        if not video_bytes:
+            raise RuntimeError("Получен пустой видеофайл")
+        if len(video_bytes) > MAX_VIDEO_FILE_BYTES:
+            raise RuntimeError(
+                f"Видео слишком большое для отправки ботом: {len(video_bytes) / 1024 / 1024:.1f} MB"
+            )
+
+        usage = result.get("usage") or {}
+        actual_cost = usage.get("cost")
+        try:
+            actual_cost = float(actual_cost) if actual_cost is not None else None
+        except (TypeError, ValueError):
+            actual_cost = None
+
+        file = BufferedInputFile(video_bytes, filename="generated_video.mp4")
+        caption = (
+            f"🎬 Готово · {item['title']} · {duration} сек\n"
+            f"Разрешение: {item['resolution']} · звук: {'да' if item['generate_audio'] else 'нет'}"
+        )
+        if actual_cost is not None:
+            caption += f"\n💰 Фактическая цена: ${actual_cost:.4f}"
+        else:
+            caption += f"\n💰 Оценка: ≈ ${estimate:.2f}"
+
+        await status_msg.delete()
+        await message.answer_video(file, caption=caption, supports_streaming=True)
+    except Exception as exc:
+        logger.exception("Video generation failed")
+        await status_msg.edit_text(f"Ошибка генерации видео: {exc}")
+    finally:
+        if video_drafts.get(user_id) == draft:
+            video_drafts[user_id] = {}
+
+
 async def start_image_mode(message: Message, user_id: int) -> None:
     pending_mode[user_id] = "image_prompt"
     await message.answer(
@@ -1515,6 +1650,115 @@ async def music_mp3_handler(callback: CallbackQuery) -> None:
         await send_music_mp3(callback.message, user_id, token)
 
 
+
+@router.message(Command("video"))
+@router.message(F.text == "🎬 Генерация видео")
+async def video_menu_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    pending_mode[user_id] = None
+    video_drafts[user_id] = {}
+    await message.answer(
+        "🎬 Выбери видеомодель. Затем выберешь длительность, напишешь промпт "
+        "и перед самой генерацией увидишь итоговую ориентировочную цену.",
+        reply_markup=video_models_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("video_model:"))
+async def video_model_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    ensure_user(user_id)
+    key = callback.data.split(":", 1)[1]
+    if key not in VIDEO_MODELS:
+        await callback.answer("Неизвестная видеомодель", show_alert=True)
+        return
+
+    video_drafts[user_id] = {"model_key": key}
+    item = VIDEO_MODELS[key]
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            f"{item['title']}\n"
+            f"Разрешение: {item['resolution']} · звук: {'да' if item['generate_audio'] else 'нет'}\n"
+            f"Цена: ≈ ${item['price_per_second']:.3f}/сек ({item['price_note']})\n\n"
+            "Выбери длительность:",
+            reply_markup=video_duration_keyboard(key),
+        )
+
+
+@router.callback_query(F.data.startswith("video_duration:"))
+async def video_duration_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    ensure_user(user_id)
+
+    try:
+        _, key, seconds_raw = callback.data.split(":", 2)
+        seconds = int(seconds_raw)
+    except (ValueError, AttributeError):
+        await callback.answer("Некорректная длительность", show_alert=True)
+        return
+
+    if key not in VIDEO_MODELS or seconds not in VIDEO_MODELS[key]["durations"]:
+        await callback.answer("Эта длительность не поддерживается", show_alert=True)
+        return
+
+    video_drafts[user_id] = {"model_key": key, "duration": seconds}
+    pending_mode[user_id] = "video_prompt"
+    item = VIDEO_MODELS[key]
+    estimate = video_estimated_cost(key, seconds)
+
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            f"🎬 {item['title']} · {seconds} сек\n"
+            f"Предварительная цена: ≈ ${estimate:.2f}\n\n"
+            "Теперь отправь одним сообщением промпт для ролика."
+        )
+
+
+@router.callback_query(F.data == "video_confirm")
+async def video_confirm_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    ensure_user(user_id)
+    draft = dict(video_drafts.get(user_id) or {})
+    if not draft.get("model_key") or not draft.get("duration") or not draft.get("prompt"):
+        await callback.answer("Параметры генерации устарели", show_alert=True)
+        return
+
+    await callback.answer("Генерация запущена")
+    if callback.message:
+        await callback.message.edit_text(
+            "✅ Запущено. Видео генерируется; после завершения бот пришлёт MP4 сюда."
+        )
+        asyncio.create_task(generate_video_and_send(callback.message, user_id, draft))
+
+
+@router.callback_query(F.data == "video_cancel")
+async def video_cancel_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    video_drafts[user_id] = {}
+    pending_mode[user_id] = None
+    await callback.answer("Отменено")
+    if callback.message:
+        await callback.message.edit_text("Генерация видео отменена.")
+
+
 @router.message(Command("voice"))
 @router.message(F.text == "🎙 Голосовые нейронки")
 async def voice_info_handler(message: Message) -> None:
@@ -1595,6 +1839,33 @@ async def chat_handler(message: Message) -> None:
     if pending_mode.get(user_id) == "music_search":
         pending_mode[user_id] = None
         await send_music_results(message, user_id, text)
+        return
+
+    if pending_mode.get(user_id) == "video_prompt":
+        pending_mode[user_id] = None
+        draft = video_drafts.get(user_id) or {}
+        key = draft.get("model_key")
+        duration = draft.get("duration")
+        if key not in VIDEO_MODELS or duration not in VIDEO_MODELS[key]["durations"]:
+            video_drafts[user_id] = {}
+            await message.answer("Параметры видео потерялись. Открой «🎬 Генерация видео» заново.")
+            return
+
+        draft["prompt"] = text
+        video_drafts[user_id] = draft
+        item = VIDEO_MODELS[key]
+        estimate = video_estimated_cost(key, int(duration))
+        await message.answer(
+            f"⚠️ Подтверждение генерации\n\n"
+            f"Модель: {item['title']}\n"
+            f"Длительность: {duration} сек\n"
+            f"Разрешение: {item['resolution']}\n"
+            f"Звук: {'да' if item['generate_audio'] else 'нет'}\n"
+            f"Ориентировочная цена: ≈ ${estimate:.2f}\n\n"
+            f"Промпт:\n{text}\n\n"
+            "Цена ориентировочная; фактическую стоимость OpenRouter покажу после генерации.",
+            reply_markup=video_confirm_keyboard(),
+        )
         return
 
     await process_prompt(message, user_id, text)
