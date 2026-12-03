@@ -43,6 +43,8 @@ STT_MODEL = (os.getenv("STT_MODEL") or "openai/whisper-large-v3-turbo").strip()
 IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "openai/gpt-image-2.6-flare").strip()
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "3000"))
+RP_OUTPUT_TOKENS = int(os.getenv("RP_OUTPUT_TOKENS", "6000"))
+RP_SUMMARY_MODEL = (os.getenv("RP_SUMMARY_MODEL") or "deepseek/deepseek-v4.1-flash-1017").strip()
 
 MODEL_OPTIONS = {
     "free": {
@@ -89,6 +91,41 @@ MODEL_OPTIONS = {
     },
 }
 
+RP_MODEL_OPTIONS = {
+    "deepseek_rp": {
+        "title": "💚 DeepSeek V4.1 Flash — очень длинная память",
+        "model": "deepseek/deepseek-v4.1-flash-1017",
+        "input_per_m": 0.036,
+        "output_per_m": 0.50,
+        "context_tokens": 1_048_576,
+        "memory_budget_tokens": 350_000,
+    },
+    "cydonia": {
+        "title": "🔥 Cydonia 24B V4.1 — RP / creative",
+        "model": "thedrummer/cydonia-24b-v4.1",
+        "input_per_m": 0.30,
+        "output_per_m": 0.50,
+        "context_tokens": 131_072,
+        "memory_budget_tokens": 85_000,
+    },
+    "venice": {
+        "title": "🔓 Venice Uncensored — минимум фильтров",
+        "model": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+        "input_per_m": 0.20,
+        "output_per_m": 0.90,
+        "context_tokens": 128_000,
+        "memory_budget_tokens": 82_000,
+    },
+    "euryale": {
+        "title": "✍️ Euryale 70B v2.2 — литературный RP",
+        "model": "sao10k/l3.1-euryale-70b",
+        "input_per_m": 0.85,
+        "output_per_m": 0.85,
+        "context_tokens": 131_072,
+        "memory_budget_tokens": 85_000,
+    },
+}
+
 SYSTEM_PROMPT = (
     "Ты личный ИИ-ассистент пользователя. "
     "По умолчанию отвечай на русском языке. "
@@ -108,6 +145,7 @@ dialogs: Dict[int, Dict[str, List[dict]]] = {}
 active_dialog: Dict[int, str] = {}
 selected_model: Dict[int, str] = {}
 pending_mode: Dict[int, str | None] = {}
+dialog_summaries: Dict[int, Dict[str, str]] = {}
 
 
 def is_allowed(user_id: int | None) -> bool:
@@ -122,13 +160,52 @@ def ensure_user(user_id: int) -> None:
     active_dialog[user_id] = "Диалог 1"
     selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
     pending_mode[user_id] = None
+    dialog_summaries[user_id] = {"Диалог 1": ""}
 
 
 def model_title(model_id: str) -> str:
     for item in MODEL_OPTIONS.values():
         if item["model"] == model_id:
             return item["title"]
+    for item in RP_MODEL_OPTIONS.values():
+        if item["model"] == model_id:
+            return item["title"]
     return model_id
+
+
+def roleplay_config(model_id: str) -> dict | None:
+    for item in RP_MODEL_OPTIONS.values():
+        if item["model"] == model_id:
+            return item
+    return None
+
+
+def rough_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+def history_tokens(messages: List[dict]) -> int:
+    return sum(rough_tokens(str(item.get("content", ""))) + 8 for item in messages)
+
+
+def estimate_long_rp_cost(item: dict) -> float:
+    # 200 длинных сообщений: 100 пользовательских + 100 ответов,
+    # ориентировочно по 1000 токенов каждое.
+    turns = 100
+    per_message = 1000
+    summary_tokens = 5000
+    budget = item["memory_budget_tokens"]
+    total_input = 0
+
+    for turn in range(1, turns + 1):
+        full_context = (2 * turn - 1) * per_message
+        total_input += min(full_context, budget + summary_tokens)
+
+    total_output = turns * per_message
+    return (
+        total_input * item["input_per_m"] / 1_000_000
+        + total_output * item["output_per_m"] / 1_000_000
+    )
 
 
 def estimate_request_cost(model_key: str, input_tokens: int = 1000, output_tokens: int = 1000) -> float:
@@ -156,16 +233,17 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             ],
             [
                 KeyboardButton(text="🧠 Модель"),
+                KeyboardButton(text="🎭 Ролевые нейронки"),
+            ],
+            [
                 KeyboardButton(text="🖼 Генерация изображений"),
-            ],
-            [
                 KeyboardButton(text="🎙 Голосовые нейронки"),
-                KeyboardButton(text="🧹 Очистить диалог"),
             ],
             [
+                KeyboardButton(text="🧹 Очистить диалог"),
                 KeyboardButton(text="📌 Команды"),
-                KeyboardButton(text="ℹ️ Статус"),
             ],
+            [KeyboardButton(text="ℹ️ Статус")],
         ],
         resize_keyboard=True,
     )
@@ -181,6 +259,37 @@ def models_keyboard() -> InlineKeyboardMarkup:
                 )
             ]
             for key, item in MODEL_OPTIONS.items()
+        ]
+    )
+
+
+def roleplay_models_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=item["title"],
+                    callback_data=f"rpmodel:{key}",
+                )
+            ]
+            for key, item in RP_MODEL_OPTIONS.items()
+        ]
+    )
+
+
+def roleplay_confirm_keyboard(model_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Использовать для RP",
+                    callback_data=f"rp_confirm:{model_key}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="rp_cancel",
+                ),
+            ]
         ]
     )
 
@@ -234,6 +343,7 @@ async def install_bot_commands() -> None:
         BotCommand(command="newdialog", description="создать новый диалог"),
         BotCommand(command="dialogs", description="список и выбор диалога"),
         BotCommand(command="model", description="выбрать модель"),
+        BotCommand(command="roleplay", description="ролевые модели с длинной памятью"),
         BotCommand(command="image", description="режим генерации изображений"),
         BotCommand(command="voice", description="как работают голосовые нейронки"),
         BotCommand(command="clear", description="очистить текущий диалог"),
