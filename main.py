@@ -589,6 +589,15 @@ async def install_bot_commands() -> None:
         BotCommand(command="help", description="список кнопок и команд"),
     ]
     await bot.set_my_commands(commands)
+    await bot.set_my_description(
+        "Исаков AI — личный Telegram-ассистент на локальном сервере ASUS. "
+        "Работает в Docker: Qwen через Ollama, PostgreSQL для истории диалогов "
+        "и OpenRouter для облачных моделей и дополнительных функций. "
+        "Для доступа к моделям требуется ключ администратора."
+    )
+    await bot.set_my_short_description(
+        "Исаков AI · локальный сервер ASUS · Qwen/Ollama + OpenRouter"
+    )
 
 
 def choose_local_model(messages: List[dict], model: str) -> str:
@@ -1488,10 +1497,11 @@ async def start_handler(message: Message) -> None:
 
     ensure_user(user_id)
     await message.answer(
-        "Исаков AI запущен.\n\n"
+        "🏠 Исаков AI · локальный сервер ASUS\n"
+        "Docker + Ollama/Qwen + PostgreSQL; облачные модели через OpenRouter.\n\n"
         f"Активный диалог: {active_dialog[user_id]}\n"
         f"Модель: {model_title(selected_model[user_id])}\n"
-        f"Image-модель: {IMAGE_MODEL}\n\n"
+        "Для смены модели используй «🧠 Модель».\n"
         "Пиши сообщение обычным текстом или отправляй голосовое.",
         reply_markup=main_keyboard(user_id),
     )
@@ -1542,7 +1552,11 @@ async def status_handler(message: Message) -> None:
         f"Сообщений в живой памяти: {len(history)}\n"
         f"Долговременное резюме: {'есть' if dialog_summaries[user_id].get(active_dialog[user_id]) else 'нет'}\n"
         f"Режим: {pending_mode.get(user_id) or 'обычный'}\n"
-        "Хранилище: RAM (до перезапуска/засыпания Render)"
+        "Сервер: локальный ASUS, Docker (Telegram long polling)\n"
+        "Локальный ИИ: Ollama / Qwen 0.6B, 4B, 8B\n"
+        "Облачный ИИ: OpenRouter (при выборе или резервном вызове)\n"
+        "Хранилище: PostgreSQL (диалоги и резюме); "
+        "ключи доступа и временное состояние — RAM"
     )
 
 
