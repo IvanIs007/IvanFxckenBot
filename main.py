@@ -40,6 +40,7 @@ RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
+YANDEX_MUSIC_API_URL = "https://api.music.yandex.net/search"
 STT_MODEL = (os.getenv("STT_MODEL") or "openai/whisper-large-v3-turbo").strip()
 IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "openai/gpt-image-2.6-flare").strip()
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
@@ -446,6 +447,142 @@ async def ask_openrouter(
     if not content:
         raise RuntimeError("OpenRouter вернул пустой ответ")
     return content
+
+
+def format_duration(duration_ms: int | None) -> str:
+    if not duration_ms:
+        return ""
+    total_seconds = max(0, int(duration_ms) // 1000)
+    minutes, seconds = divmod(total_seconds, 60)
+    return f"{minutes}:{seconds:02d}"
+
+
+async def search_yandex_music(query: str, limit: int = 5) -> List[dict]:
+    params = {
+        "text": query,
+        "type": "track",
+        "page": 0,
+        "nocorrect": "False",
+    }
+
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+        response = await client.get(YANDEX_MUSIC_API_URL, params=params)
+
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"Яндекс Музыка: HTTP {response.status_code}"
+        )
+
+    data = response.json()
+    tracks_block = (data.get("result") or {}).get("tracks") or {}
+    raw_tracks = tracks_block.get("results") or []
+
+    results = []
+    for track in raw_tracks[:limit]:
+        track_id = str(track.get("id") or track.get("realId") or "").strip()
+        title = str(track.get("title") or "Без названия").strip()
+        artists = [
+            str(artist.get("name") or "").strip()
+            for artist in (track.get("artists") or [])
+            if artist.get("name")
+        ]
+        artist_text = ", ".join(artists) or "Неизвестный исполнитель"
+
+        albums = track.get("albums") or []
+        album = albums[0] if albums else {}
+        album_id = str(album.get("id") or "").strip()
+        album_title = str(album.get("title") or "").strip()
+        duration = format_duration(track.get("durationMs"))
+
+        if not track_id:
+            continue
+
+        if album_id:
+            url = f"https://music.yandex.ru/album/{album_id}/track/{track_id}"
+        else:
+            url = f"https://music.yandex.ru/track/{track_id}"
+
+        results.append(
+            {
+                "title": title,
+                "artist": artist_text,
+                "album": album_title,
+                "duration": duration,
+                "url": url,
+            }
+        )
+
+    return results
+
+
+def yandex_music_results_keyboard(results: List[dict], query: str) -> InlineKeyboardMarkup:
+    rows = []
+    for index, item in enumerate(results, start=1):
+        label = f"{index}. {item['artist']} — {item['title']}"
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append(
+            [InlineKeyboardButton(text=label, url=item["url"])]
+        )
+
+    fallback_url = f"https://music.yandex.ru/search?text={quote(query)}"
+    rows.append(
+        [InlineKeyboardButton(text="🔎 Открыть весь поиск", url=fallback_url)]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_yandex_music_results(message: Message, query: str) -> None:
+    status = await message.answer("🎵 Ищу в Яндекс Музыке…")
+
+    try:
+        results = await search_yandex_music(query)
+    except Exception as exc:
+        logger.exception("Yandex Music search failed")
+        fallback_url = f"https://music.yandex.ru/search?text={quote(query)}"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔎 Открыть поиск", url=fallback_url)]
+            ]
+        )
+        await status.edit_text(
+            "Не удалось получить каталог напрямую. Открываю обычный поиск Яндекс Музыки.",
+            reply_markup=keyboard,
+        )
+        return
+
+    if not results:
+        fallback_url = f"https://music.yandex.ru/search?text={quote(query)}"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔎 Искать в Яндекс Музыке", url=fallback_url)]
+            ]
+        )
+        await status.edit_text(
+            f"По запросу «{query}» точных треков не нашлось.",
+            reply_markup=keyboard,
+        )
+        return
+
+    lines = [f"🎵 Нашёл варианты по запросу «{query}»:", ""]
+    for index, item in enumerate(results, start=1):
+        meta = []
+        if item["album"]:
+            meta.append(item["album"])
+        if item["duration"]:
+            meta.append(item["duration"])
+        suffix = f" · {' · '.join(meta)}" if meta else ""
+        lines.append(
+            f"{index}. {item['artist']} — {item['title']}{suffix}"
+        )
+
+    lines.append("")
+    lines.append("Нажми на нужный вариант, чтобы сразу открыть конкретный трек.")
+
+    await status.edit_text(
+        "\n".join(lines),
+        reply_markup=yandex_music_results_keyboard(results, query),
+    )
 
 
 async def transcribe_voice(file_id: str) -> tuple[str, float | None]:
@@ -1062,24 +1199,15 @@ async def music_search_handler(message: Message, command: CommandObject | None =
     args = (command.args or "").strip() if command else ""
 
     if args:
-        query = quote(args)
-        url = f"https://music.yandex.ru/search?text={query}"
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🎵 Открыть в Яндекс Музыке", url=url)]
-            ]
-        )
-        await message.answer(
-            f"🎵 Поиск в Яндекс Музыке:\n{args}",
-            reply_markup=keyboard,
-        )
+        pending_mode[user_id] = None
+        await send_yandex_music_results(message, args)
         return
 
     pending_mode[user_id] = "music_search"
     await message.answer(
         "🎵 Поиск Яндекс Музыки включён.\n\n"
         "Отправь название трека, исполнителя или оба сразу. "
-        "Я подготовлю прямой поиск в Яндекс Музыке."
+        "Я покажу несколько готовых вариантов и дам ссылку сразу на каждый найденный трек."
     )
 
 
@@ -1162,17 +1290,7 @@ async def chat_handler(message: Message) -> None:
 
     if pending_mode.get(user_id) == "music_search":
         pending_mode[user_id] = None
-        query = quote(text)
-        url = f"https://music.yandex.ru/search?text={query}"
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🎵 Открыть в Яндекс Музыке", url=url)]
-            ]
-        )
-        await message.answer(
-            f"🎵 Поиск в Яндекс Музыке:\n{text}",
-            reply_markup=keyboard,
-        )
+        await send_yandex_music_results(message, text)
         return
 
     await process_prompt(message, user_id, text)
