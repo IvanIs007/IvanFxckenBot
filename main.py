@@ -2,6 +2,7 @@ import base64
 import logging
 import os
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 from typing import Dict, List
 
 import httpx
@@ -289,10 +290,13 @@ def main_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="🎙 Голосовые нейронки"),
             ],
             [
+                KeyboardButton(text="🎵 Поиск музыки"),
                 KeyboardButton(text="🧹 Очистить диалог"),
-                KeyboardButton(text="📌 Команды"),
             ],
-            [KeyboardButton(text="ℹ️ Статус")],
+            [
+                KeyboardButton(text="📌 Команды"),
+                KeyboardButton(text="ℹ️ Статус"),
+            ],
         ],
         resize_keyboard=True,
     )
@@ -394,6 +398,7 @@ async def install_bot_commands() -> None:
         BotCommand(command="model", description="выбрать модель"),
         BotCommand(command="roleplay", description="ролевые модели с длинной памятью"),
         BotCommand(command="image", description="режим генерации изображений"),
+        BotCommand(command="music", description="поиск в Яндекс Музыке"),
         BotCommand(command="voice", description="как работают голосовые нейронки"),
         BotCommand(command="clear", description="очистить текущий диалог"),
         BotCommand(command="status", description="состояние бота и текущего диалога"),
@@ -762,6 +767,7 @@ async def help_handler(message: Message) -> None:
         "/model — выбрать модель текста\n"
         "/roleplay — ролевые модели с длинной памятью\n"
         "/image — генерация изображений\n"
+        "/music — поиск в Яндекс Музыке\n"
         "/voice — как работают голосовые нейронки\n"
         "/clear — очистить текущий диалог\n"
         "/status — состояние бота\n"
@@ -1045,6 +1051,38 @@ async def clear_dialog_handler(message: Message) -> None:
     await message.answer(f"{name} очищен.")
 
 
+@router.message(Command("music"))
+@router.message(F.text == "🎵 Поиск музыки")
+async def music_search_handler(message: Message, command: CommandObject | None = None) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    args = (command.args or "").strip() if command else ""
+
+    if args:
+        query = quote(args)
+        url = f"https://music.yandex.ru/search?text={query}"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🎵 Открыть в Яндекс Музыке", url=url)]
+            ]
+        )
+        await message.answer(
+            f"🎵 Поиск в Яндекс Музыке:\n{args}",
+            reply_markup=keyboard,
+        )
+        return
+
+    pending_mode[user_id] = "music_search"
+    await message.answer(
+        "🎵 Поиск Яндекс Музыки включён.\n\n"
+        "Отправь название трека, исполнителя или оба сразу. "
+        "Я подготовлю прямой поиск в Яндекс Музыке."
+    )
+
+
 @router.message(Command("voice"))
 @router.message(F.text == "🎙 Голосовые нейронки")
 async def voice_info_handler(message: Message) -> None:
@@ -1120,6 +1158,21 @@ async def chat_handler(message: Message) -> None:
     if pending_mode.get(user_id) == "image_prompt":
         pending_mode[user_id] = None
         await generate_and_send_image(message, text)
+        return
+
+    if pending_mode.get(user_id) == "music_search":
+        pending_mode[user_id] = None
+        query = quote(text)
+        url = f"https://music.yandex.ru/search?text={query}"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🎵 Открыть в Яндекс Музыке", url=url)]
+            ]
+        )
+        await message.answer(
+            f"🎵 Поиск в Яндекс Музыке:\n{text}",
+            reply_markup=keyboard,
+        )
         return
 
     await process_prompt(message, user_id, text)
