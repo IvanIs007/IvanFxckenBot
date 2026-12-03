@@ -257,6 +257,19 @@ def all_access_models() -> Dict[str, dict]:
         combined[f"text:{key}"] = item
     for key, item in RP_MODEL_OPTIONS.items():
         combined[f"rp:{key}"] = item
+    combined["image:default"] = {
+        "title": f"🖼 Image · {IMAGE_MODEL}",
+        "model": IMAGE_MODEL,
+    }
+    combined["voice:default"] = {
+        "title": f"🎙 Voice/STT · {STT_MODEL}",
+        "model": STT_MODEL,
+    }
+    for key, item in VIDEO_MODELS.items():
+        combined[f"video:{key}"] = {
+            "title": item["title"],
+            "model": item["model"],
+        }
     return combined
 
 
@@ -1346,6 +1359,9 @@ async def generate_video_and_send(message: Message, user_id: int, draft: dict) -
 
 
 async def start_image_mode(message: Message, user_id: int) -> None:
+    if not user_has_model(user_id, IMAGE_MODEL):
+        await message.answer("🔒 У вас нет ключа доступа к модели генерации изображений.")
+        return
     pending_mode[user_id] = "image_prompt"
     await message.answer(
         "🖼 Режим генерации изображений включён.\n\n"
@@ -1867,6 +1883,12 @@ async def video_menu_handler(message: Message) -> None:
     ensure_user(user_id)
     pending_mode[user_id] = None
     video_drafts[user_id] = {}
+    available_video = any(
+        user_has_model(user_id, item["model"]) for item in VIDEO_MODELS.values()
+    )
+    if not available_video:
+        await message.answer("🔒 У вас нет ключа доступа к моделям генерации видео.")
+        return
     await message.answer(
         "🎬 Выбери видеомодель. Затем выберешь длительность, напишешь промпт "
         "и перед самой генерацией увидишь итоговую ориентировочную цену.",
@@ -1886,8 +1908,12 @@ async def video_model_handler(callback: CallbackQuery) -> None:
         await callback.answer("Неизвестная видеомодель", show_alert=True)
         return
 
-    video_drafts[user_id] = {"model_key": key}
     item = VIDEO_MODELS[key]
+    if not user_has_model(user_id, item["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
+
+    video_drafts[user_id] = {"model_key": key}
     await callback.answer()
     if callback.message:
         await callback.message.edit_text(
@@ -2005,6 +2031,9 @@ async def voice_handler(message: Message) -> None:
         return
 
     ensure_user(user_id)
+    if not user_has_model(user_id, STT_MODEL):
+        await message.answer("🔒 У вас нет ключа доступа к голосовой модели.")
+        return
     status = await message.answer("🎙 Распознаю голос…")
 
     try:
