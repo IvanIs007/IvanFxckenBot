@@ -353,11 +353,16 @@ async def install_bot_commands() -> None:
     await bot.set_my_commands(commands)
 
 
-async def ask_openrouter(messages: List[dict], model: str) -> str:
+async def ask_openrouter(
+    messages: List[dict],
+    model: str,
+    system_prompt: str = SYSTEM_PROMPT,
+    max_tokens: int = MAX_OUTPUT_TOKENS,
+) -> str:
     payload = {
         "model": model,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
-        "max_tokens": MAX_OUTPUT_TOKENS,
+        "messages": [{"role": "system", "content": system_prompt}] + messages,
+        "max_tokens": max_tokens,
     }
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -512,16 +517,120 @@ async def generate_image(prompt: str) -> tuple[bytes, str, float | None, str]:
     return image_bytes, media_type, cost, ext
 
 
+async def summarize_roleplay_memory(user_id: int, dialog_name: str, model_cfg: dict) -> None:
+    history = dialogs[user_id][dialog_name]
+    budget = model_cfg["memory_budget_tokens"]
+
+    if history_tokens(history) <= budget:
+        return
+
+    recent = []
+    recent_tokens = 0
+    target_recent = int(budget * 0.72)
+
+    for item in reversed(history):
+        item_tokens = rough_tokens(str(item.get("content", ""))) + 8
+        if recent and recent_tokens + item_tokens > target_recent:
+            break
+        recent.append(item)
+        recent_tokens += item_tokens
+
+    recent.reverse()
+    old_count = len(history) - len(recent)
+    if old_count <= 0:
+        return
+
+    old_messages = history[:old_count]
+    previous_summary = dialog_summaries[user_id].get(dialog_name, "")
+
+    summary_prompt = (
+        "Сожми старую часть ролевого диалога в долговременную память. "
+        "Сохрани только факты, которые могут понадобиться позже: персонажи и их характеры, "
+        "отношения, внешность и устойчивые особенности, важные события и их порядок, "
+        "локации, предметы, договорённости, обещания, секреты, незавершённые сюжетные линии, "
+        "предпочитаемый стиль и точку зрения. Не продолжай сцену и не придумывай новые факты. "
+        "Если старая память уже есть, аккуратно объедини её с новыми фактами. "
+        "Пиши компактно, структурированно и без художественной воды."
+    )
+
+    memory_input = []
+    if previous_summary:
+        memory_input.append(
+            {
+                "role": "user",
+                "content": "Предыдущая долговременная память:\n" + previous_summary,
+            }
+        )
+
+    memory_input.append(
+        {
+            "role": "user",
+            "content": "Старые сообщения для сжатия:\n"
+            + "\n".join(
+                f"{item.get('role', 'unknown')}: {item.get('content', '')}"
+                for item in old_messages
+            ),
+        }
+    )
+
+    try:
+        new_summary = await ask_openrouter(
+            memory_input,
+            RP_SUMMARY_MODEL,
+            system_prompt=summary_prompt,
+            max_tokens=2500,
+        )
+    except Exception:
+        logger.exception("Roleplay memory summarization failed")
+        return
+
+    dialog_summaries[user_id][dialog_name] = new_summary
+    dialogs[user_id][dialog_name] = recent
+
+
+def roleplay_system_prompt(user_id: int, dialog_name: str) -> str:
+    memory = dialog_summaries[user_id].get(dialog_name, "")
+    prompt = (
+        SYSTEM_PROMPT
+        + " Это ролевой диалог. Поддерживай непрерывность персонажей, отношений, "
+          "событий, мира и ранее установленных деталей. Не ломай характеры без причины "
+          "и не забывай незавершённые сюжетные линии."
+    )
+    if memory:
+        prompt += (
+            "\n\nДОЛГОВРЕМЕННАЯ ПАМЯТЬ ДИАЛОГА. Используй её как уже произошедшие "
+            "факты и не противоречь ей без явной причины:\n" + memory
+        )
+    return prompt
+
+
 async def process_prompt(message: Message, user_id: int, text: str) -> None:
     name = active_dialog[user_id]
     history = dialogs[user_id][name]
     history.append({"role": "user", "content": text})
-    history[:] = history[-MAX_HISTORY_MESSAGES:]
+
+    model_id = selected_model[user_id]
+    rp_cfg = roleplay_config(model_id)
+
+    if rp_cfg:
+        await summarize_roleplay_memory(user_id, name, rp_cfg)
+        history = dialogs[user_id][name]
+        system_prompt = roleplay_system_prompt(user_id, name)
+        output_tokens = RP_OUTPUT_TOKENS
+    else:
+        history[:] = history[-MAX_HISTORY_MESSAGES:]
+        system_prompt = SYSTEM_PROMPT
+        output_tokens = MAX_OUTPUT_TOKENS
 
     status = await message.answer("Думаю…")
 
     try:
-        answer = await ask_openrouter(history, selected_model[user_id])
+        answer = await ask_openrouter(
+            history,
+            model_id,
+            system_prompt=system_prompt,
+            max_tokens=output_tokens,
+        )
     except Exception as exc:
         logger.exception("AI request failed")
         if history and history[-1].get("role") == "user":
@@ -530,7 +639,8 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         return
 
     history.append({"role": "assistant", "content": answer})
-    history[:] = history[-MAX_HISTORY_MESSAGES:]
+    if not rp_cfg:
+        history[:] = history[-MAX_HISTORY_MESSAGES:]
 
     await status.delete()
     await send_long(message, answer)
@@ -606,6 +716,7 @@ async def help_handler(message: Message) -> None:
         "/newdialog — создать новый диалог\n"
         "/dialogs — показать мои диалоги\n"
         "/model — выбрать модель текста\n"
+        "/roleplay — ролевые модели с длинной памятью\n"
         "/image — генерация изображений\n"
         "/voice — как работают голосовые нейронки\n"
         "/clear — очистить текущий диалог\n"
@@ -629,9 +740,10 @@ async def status_handler(message: Message) -> None:
         f"Модель: {model_title(selected_model[user_id])}\n"
         f"Image-модель: {IMAGE_MODEL}\n"
         f"Voice-модель: {STT_MODEL}\n"
-        f"Сообщений в контексте: {len(history)} / {MAX_HISTORY_MESSAGES}\n"
+        f"Сообщений в живой памяти: {len(history)}\n"
+        f"Долговременное резюме: {'есть' if dialog_summaries[user_id].get(active_dialog[user_id]) else 'нет'}\n"
         f"Режим: {pending_mode.get(user_id) or 'обычный'}\n"
-        "Хранилище: RAM (до перезапуска Render)"
+        "Хранилище: RAM (до перезапуска/засыпания Render)"
     )
 
 
@@ -649,6 +761,7 @@ async def new_dialog_handler(message: Message) -> None:
 
     name = f"Диалог {number}"
     dialogs[user_id][name] = []
+    dialog_summaries[user_id][name] = ""
     active_dialog[user_id] = name
     pending_mode[user_id] = None
     await message.answer(f"Создан и выбран: {name}")
@@ -784,6 +897,95 @@ async def cancel_expensive_model_handler(callback: CallbackQuery) -> None:
         await callback.message.edit_text("Переключение на дорогую модель отменено.")
 
 
+@router.message(Command("roleplay"))
+@router.message(F.text == "🎭 Ролевые нейронки")
+async def roleplay_menu_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    await message.answer(
+        "🎭 Ролевые модели с увеличенной памятью.\n\n"
+        "Старые сцены автоматически сжимаются в долговременную память, "
+        "а большой свежий кусок диалога хранится дословно. "
+        "Перед включением каждой модели покажу оценку цены длинной сессии.",
+        reply_markup=roleplay_models_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("rpmodel:"))
+async def roleplay_model_warning_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    key = callback.data.split(":", 1)[1]
+    if key not in RP_MODEL_OPTIONS:
+        await callback.answer("Неизвестная RP-модель", show_alert=True)
+        return
+
+    item = RP_MODEL_OPTIONS[key]
+    estimate = estimate_long_rp_cost(item)
+    context_k = item["context_tokens"] / 1000
+
+    text = (
+        f"⚠️ {item['title']}\n\n"
+        f"Контекст модели: ~{context_k:,.0f}K токенов\n"
+        f"Цена: ${item['input_per_m']:.3f}/M вход + "
+        f"${item['output_per_m']:.3f}/M выход\n\n"
+        "Оценка длинной ролевой:\n"
+        "• 200 длинных сообщений\n"
+        "• 100 твоих + 100 ответов\n"
+        "• примерно по 1000 токенов каждое\n"
+        f"• с нашей автосжатой памятью: ≈ ${estimate:.2f}\n\n"
+        "Фактическая сумма зависит от реальной длины сообщений, тарифа провайдера "
+        "и кэширования OpenRouter. Включить модель?"
+    )
+
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            text,
+            reply_markup=roleplay_confirm_keyboard(key),
+        )
+
+
+@router.callback_query(F.data.startswith("rp_confirm:"))
+async def roleplay_model_confirm_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    ensure_user(user_id)
+    key = callback.data.split(":", 1)[1]
+
+    if key not in RP_MODEL_OPTIONS:
+        await callback.answer("Неизвестная RP-модель", show_alert=True)
+        return
+
+    item = RP_MODEL_OPTIONS[key]
+    selected_model[user_id] = item["model"]
+    pending_mode[user_id] = None
+
+    await callback.answer("RP-модель включена")
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ Включена: {item['title']}\n"
+            "Длинная память активна: свежая история хранится дословно, "
+            "старые сцены автоматически сжимаются в долговременное резюме."
+        )
+
+
+@router.callback_query(F.data == "rp_cancel")
+async def roleplay_model_cancel_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    await callback.answer("Отменено")
+    if callback.message:
+        await callback.message.edit_text("Переключение RP-модели отменено.")
+
+
 @router.message(Command("clear"))
 @router.message(F.text == "🧹 Очистить диалог")
 async def clear_dialog_handler(message: Message) -> None:
@@ -794,6 +996,7 @@ async def clear_dialog_handler(message: Message) -> None:
     ensure_user(user_id)
     name = active_dialog[user_id]
     dialogs[user_id][name] = []
+    dialog_summaries[user_id][name] = ""
     pending_mode[user_id] = None
     await message.answer(f"{name} очищен.")
 
