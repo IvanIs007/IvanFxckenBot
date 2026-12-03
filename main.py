@@ -34,7 +34,13 @@ OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
 ALLOWED_TELEGRAM_ID = int(os.environ["ALLOWED_TELEGRAM_ID"])
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-DEFAULT_MODEL = (os.getenv("DEFAULT_MODEL") or "openrouter/free").strip() or "openrouter/free"
+DEFAULT_MODEL = (os.getenv("DEFAULT_MODEL") or "local/auto").strip() or "local/auto"
+OLLAMA_URL = (os.getenv("OLLAMA_URL") or "http://ollama:11434").rstrip("/")
+LOCAL_FAST = (os.getenv("LOCAL_FAST") or "qwen3:0.6b").strip()
+LOCAL_BALANCED = (os.getenv("LOCAL_BALANCED") or "qwen3:4b").strip()
+LOCAL_STRONG = (os.getenv("LOCAL_STRONG") or "qwen3:8b").strip()
+LOCAL_FALLBACK_MODEL = (os.getenv("LOCAL_FALLBACK_MODEL") or "openrouter/free").strip()
+LOCAL_TIMEOUT = int(os.getenv("LOCAL_TIMEOUT", "240"))
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").rstrip("/")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
@@ -83,6 +89,10 @@ VIDEO_MODELS = {
 }
 
 MODEL_OPTIONS = {
+    "local_auto": {"title": "🏠 Qwen Авто (основная, бесплатно)", "model": "local/auto", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
+    "local_fast": {"title": "⚡ Qwen быстрая · 0.6B", "model": "local/fast", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
+    "local_balanced": {"title": "⚖️ Qwen средняя · 4B", "model": "local/balanced", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
+    "local_strong": {"title": "🧠 Qwen сложная · 8B", "model": "local/strong", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
     "free": {
         "title": "🆓 OpenRouter Free (халява)",
         "model": "openrouter/free",
@@ -301,7 +311,7 @@ def ensure_user(user_id: int) -> None:
     dialogs[user_id] = {"Диалог 1": []}
     active_dialog[user_id] = "Диалог 1"
     if is_owner(user_id):
-        selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
+        selected_model[user_id] = DEFAULT_MODEL
     else:
         granted = list(user_model_access.get(user_id, set()))
         selected_model[user_id] = granted[0] if granted else DEFAULT_MODEL or "openrouter/free"
@@ -579,6 +589,68 @@ async def install_bot_commands() -> None:
         BotCommand(command="help", description="список кнопок и команд"),
     ]
     await bot.set_my_commands(commands)
+
+
+def choose_local_model(messages: List[dict], model: str) -> str:
+    if model == "local/fast":
+        return LOCAL_FAST
+    if model == "local/balanced":
+        return LOCAL_BALANCED
+    if model == "local/strong":
+        return LOCAL_STRONG
+
+    # Conservative heuristic routing, not a model-quality evaluator.
+    latest = str(messages[-1].get("content", "")) if messages else ""
+    length = len(latest)
+    complex_terms = (
+        "напиши код", "рефактор", "отлад", "проанализир", "архитектур",
+        "доказат", "математ", "алгоритм", "сложн", "программир",
+        "python", "docker", "sql", "сравни подробно",
+    )
+    if length > 1300 or any(term in latest.lower() for term in complex_terms):
+        return LOCAL_STRONG
+    if length < 180 and len(messages) < 8:
+        return LOCAL_FAST
+    return LOCAL_BALANCED
+
+
+async def ask_local_qwen(
+    messages: List[dict], model: str, system_prompt: str, max_tokens: int
+) -> str:
+    actual_model = choose_local_model(messages, model)
+    payload = {
+        "model": actual_model,
+        "messages": [{"role": "system", "content": system_prompt}] + messages,
+        "stream": False,
+        "options": {"num_predict": max_tokens},
+        "keep_alive": "5m",
+    }
+    async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT) as client:
+        response = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+    if response.status_code >= 400:
+        raise RuntimeError(f"Ollama {actual_model}: HTTP {response.status_code}: {response.text[:350]}")
+    data = response.json()
+    answer = (data.get("message") or {}).get("content") or ""
+    if not answer.strip():
+        raise RuntimeError(f"Ollama {actual_model} вернула пустой ответ")
+    return answer
+
+
+async def ask_ai(
+    messages: List[dict], model: str,
+    system_prompt: str = SYSTEM_PROMPT, max_tokens: int = MAX_OUTPUT_TOKENS,
+    allow_cloud_fallback: bool = False,
+) -> str:
+    if not model.startswith("local/"):
+        return await ask_openrouter(messages, model, system_prompt, max_tokens)
+    try:
+        return await ask_local_qwen(messages, model, system_prompt, max_tokens)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        logger.warning("Local Qwen failed: %s", exc)
+        if not allow_cloud_fallback or not LOCAL_FALLBACK_MODEL:
+            raise
+        logger.warning("Using cloud fallback: %s", LOCAL_FALLBACK_MODEL)
+        return await ask_openrouter(messages, LOCAL_FALLBACK_MODEL, system_prompt, max_tokens)
 
 
 async def ask_openrouter(
@@ -1201,11 +1273,12 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     status = await message.answer("Думаю…")
 
     try:
-        answer = await ask_openrouter(
+        answer = await ask_ai(
             history,
             model_id,
             system_prompt=system_prompt,
             max_tokens=output_tokens,
+            allow_cloud_fallback=is_owner(user_id),
         )
     except Exception as exc:
         logger.exception("AI request failed")
