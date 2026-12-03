@@ -28,6 +28,63 @@ async def connect():
                 summaries JSONB NOT NULL DEFAULT '{}'::jsonb
             )
         """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS developer_proposals (
+                id BIGSERIAL PRIMARY KEY,
+                owner_id BIGINT NOT NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                evidence TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'draft'
+                    CHECK (status IN ('draft', 'approved', 'rejected')),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        await con.execute("""
+            CREATE INDEX IF NOT EXISTS developer_proposals_owner_id_idx
+            ON developer_proposals(owner_id, id DESC)
+        """)
+
+async def create_dev_proposal(owner_id: int, title: str, content: str, evidence: str = "") -> int:
+    if pool is None:
+        raise RuntimeError("PostgreSQL не подключён")
+    async with pool.acquire() as con:
+        return await con.fetchval(
+            """INSERT INTO developer_proposals(owner_id, title, content, evidence)
+               VALUES ($1, $2, $3, $4) RETURNING id""",
+            owner_id, title[:180], content[:12000], evidence[:2500],
+        )
+
+
+async def list_dev_proposals(owner_id: int, limit: int = 8):
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT id, title, status, created_at FROM developer_proposals
+               WHERE owner_id=$1 ORDER BY id DESC LIMIT $2""", owner_id, min(limit, 20)
+        )
+
+
+async def get_dev_proposal(owner_id: int, proposal_id: int):
+    async with pool.acquire() as con:
+        return await con.fetchrow(
+            """SELECT id, title, content, evidence, status, created_at
+               FROM developer_proposals WHERE owner_id=$1 AND id=$2""",
+            owner_id, proposal_id,
+        )
+
+
+async def set_dev_proposal_status(owner_id: int, proposal_id: int, status: str) -> bool:
+    if status not in ("approved", "rejected", "draft"):
+        raise ValueError("Invalid proposal status")
+    async with pool.acquire() as con:
+        result = await con.execute(
+            """UPDATE developer_proposals SET status=$3, updated_at=NOW()
+               WHERE owner_id=$1 AND id=$2""",
+            owner_id, proposal_id, status,
+        )
+        return result == "UPDATE 1"
+
 
 async def load(main):
     async with pool.acquire() as con:
