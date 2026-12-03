@@ -1640,6 +1640,10 @@ async def select_model_handler(callback: CallbackQuery) -> None:
     item = MODEL_OPTIONS[key]
     title = item["title"]
 
+    if not user_has_model(user_id, item["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
+
     if item["tier"] == "expensive":
         typical = estimate_request_cost(key, 1000, 1000)
         longer = estimate_request_cost(key, 5000, 2000)
@@ -1681,6 +1685,10 @@ async def confirm_expensive_model_handler(callback: CallbackQuery) -> None:
         return
 
     item = MODEL_OPTIONS[key]
+    if not user_has_model(user_id, item["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
+
     selected_model[user_id] = item["model"]
     await callback.answer("Модель включена")
     if callback.message:
@@ -1728,6 +1736,10 @@ async def roleplay_model_warning_handler(callback: CallbackQuery) -> None:
         return
 
     item = RP_MODEL_OPTIONS[key]
+    if not user_has_model(callback.from_user.id, item["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
+
     estimate = estimate_long_rp_cost(item)
     context_k = item["context_tokens"] / 1000
 
@@ -1767,6 +1779,10 @@ async def roleplay_model_confirm_handler(callback: CallbackQuery) -> None:
         return
 
     item = RP_MODEL_OPTIONS[key]
+    if not user_has_model(user_id, item["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
+
     selected_model[user_id] = item["model"]
     pending_mode[user_id] = None
 
@@ -2013,12 +2029,57 @@ async def voice_handler(message: Message) -> None:
 @router.message(F.text)
 async def chat_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
-    if not is_allowed(user_id):
+    if user_id is None:
         return
 
-    ensure_user(user_id)
     text = (message.text or "").strip()
+    if pending_mode.get(user_id) != "access_key" and not is_allowed(user_id):
+        await message.answer(
+            "🔒 У вас нет доступа. Нажмите «🔑 Ввести ключ доступа».",
+            reply_markup=locked_keyboard(),
+        )
+        return
+
+    if is_allowed(user_id):
+        ensure_user(user_id)
     if not text:
+        return
+
+    if pending_mode.get(user_id) == "access_key":
+        pending_mode[user_id] = None
+        code = text.strip().upper()
+        info = access_keys.get(code)
+
+        if not info:
+            await message.answer(
+                "❌ Такой ключ не найден. Проверь символы и попробуй снова.",
+                reply_markup=locked_keyboard() if not is_allowed(user_id) else main_keyboard(user_id),
+            )
+            return
+
+        redeemed_by = info.get("redeemed_by")
+        if redeemed_by is not None and redeemed_by != user_id:
+            await message.answer(
+                "❌ Этот ключ уже использован другим пользователем.",
+                reply_markup=locked_keyboard() if not is_allowed(user_id) else main_keyboard(user_id),
+            )
+            return
+
+        model_id = info["model_id"]
+        user_model_access.setdefault(user_id, set()).add(model_id)
+        info["redeemed_by"] = user_id
+
+        # Create normal per-user state only after the first valid grant.
+        if user_id not in dialogs:
+            ensure_user(user_id)
+        selected_model[user_id] = model_id
+
+        await message.answer(
+            f"✅ Ключ активирован.\n"
+            f"Открыта модель: {info['title']}\n\n"
+            "Она сразу выбрана как текущая. Другие модели требуют собственный ключ доступа.",
+            reply_markup=main_keyboard(user_id),
+        )
         return
 
     if pending_mode.get(user_id) == "image_prompt":
