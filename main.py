@@ -9,6 +9,7 @@ from typing import Dict, List
 
 import httpx
 import developer_agent
+import storage
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -1762,13 +1763,17 @@ def developer_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🧩 Список функций", callback_data="dev_action:symbols")],
         [InlineKeyboardButton(text="🔍 Найти проблемы", callback_data="dev_action:audit")],
         [InlineKeyboardButton(text="💡 Предложить улучшение", callback_data="dev_action:improve")],
+        [InlineKeyboardButton(text="🗂 Мои предложения", callback_data="dev_proposals")],
         [InlineKeyboardButton(text="🖥 Помощник Bash", callback_data="dev_action:bash")],
         [InlineKeyboardButton(text="✍️ Задать свой вопрос", callback_data="dev_action:ask")],
         [InlineKeyboardButton(text="↩️ Админ-панель", callback_data="dev_back")],
     ])
 
 
-async def developer_answer(message: Message, question: str, evidence: str = "") -> None:
+async def developer_answer(
+    message: Message, question: str, evidence: str = "",
+    save_owner_id: int | None = None,
+) -> None:
     status = await message.answer("🛠 Qwen3:8b изучает локальные исходники (только чтение)…")
     try:
         answer = await ask_local_qwen(
@@ -1789,6 +1794,18 @@ async def developer_answer(message: Message, question: str, evidence: str = "") 
     await status.edit_text("🛠 Анализ завершён. Ответ ниже.")
     for start in range(0, len(answer), 3500):
         await message.answer(answer[start:start + 3500])
+    if save_owner_id is not None and is_owner(save_owner_id):
+        try:
+            title = next((line.strip("# * ") for line in answer.splitlines() if line.strip()), "Предложение Qwen")
+            proposal_id = await storage.create_dev_proposal(save_owner_id, title, answer, evidence)
+            await message.answer(
+                f"💾 Предложение №{proposal_id} сохранено в PostgreSQL. "
+                "Открой «🗂 Мои предложения», чтобы рассмотреть его. "
+                "Сохранение не изменяет код."
+            )
+        except Exception:
+            logger.exception("Could not save developer proposal")
+            await message.answer("⚠️ Ответ получен, но предложение не удалось сохранить в PostgreSQL.")
 
 
 @router.callback_query(F.data == "dev_menu")
@@ -1804,6 +1821,98 @@ async def developer_menu_handler(callback: CallbackQuery) -> None:
             "Команды Bash только предлагает, файлы не изменяет и не выполняет команды.",
             reply_markup=developer_keyboard(),
         )
+
+
+def developer_proposal_keyboard(proposal_id: int, status: str) -> InlineKeyboardMarkup:
+    rows = []
+    if status == "draft":
+        rows.append([
+            InlineKeyboardButton(text="✅ Одобрить план", callback_data=f"dev_review:{proposal_id}:approved"),
+            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"dev_review:{proposal_id}:rejected"),
+        ])
+    rows.append([InlineKeyboardButton(text="🗂 Все предложения", callback_data="dev_proposals")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "dev_proposals")
+async def developer_proposals_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владельцу", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        rows = await storage.list_dev_proposals(callback.from_user.id)
+    except Exception:
+        logger.exception("Could not list developer proposals")
+        await callback.message.answer("❌ Не удалось прочитать предложения из PostgreSQL.")
+        return
+    if not rows:
+        await callback.message.answer("🗂 Сохранённых предложений пока нет.")
+        return
+    buttons = [
+        [InlineKeyboardButton(
+            text=f"№{row['id']} · {row['status']} · {row['title'][:34]}",
+            callback_data=f"dev_proposal:{row['id']}",
+        )]
+        for row in rows
+    ]
+    await callback.message.answer(
+        "🗂 Предложения Qwen (последние 8):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+@router.callback_query(F.data.startswith("dev_proposal:"))
+async def developer_proposal_detail_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владельцу", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        proposal_id = int(callback.data.split(":")[1])
+        proposal = await storage.get_dev_proposal(callback.from_user.id, proposal_id)
+    except (ValueError, IndexError):
+        await callback.message.answer("Некорректный номер предложения.")
+        return
+    if not proposal:
+        await callback.message.answer("Предложение не найдено.")
+        return
+    text = f"🧩 Предложение №{proposal_id} · {proposal['status']}\n\n{proposal['content']}"
+    for offset in range(0, len(text), 3500):
+        await callback.message.answer(text[offset:offset + 3500])
+    await callback.message.answer(
+        "Одобрение меняет только статус в базе, не исходники и не Docker.",
+        reply_markup=developer_proposal_keyboard(proposal_id, proposal["status"]),
+    )
+
+
+@router.callback_query(F.data.startswith("dev_review:"))
+async def developer_review_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владельцу", show_alert=True)
+        return
+    try:
+        _, raw_id, status = callback.data.split(":")
+        proposal_id = int(raw_id)
+        if status not in ("approved", "rejected"):
+            raise ValueError("Invalid status")
+        proposal = await storage.get_dev_proposal(callback.from_user.id, proposal_id)
+        if not proposal or proposal["status"] != "draft":
+            await callback.answer("Предложение уже рассмотрено или отсутствует", show_alert=True)
+            return
+        await storage.set_dev_proposal_status(callback.from_user.id, proposal_id, status)
+    except (ValueError, IndexError):
+        await callback.answer("Некорректное действие", show_alert=True)
+        return
+    except Exception:
+        logger.exception("Could not review developer proposal")
+        await callback.answer("Ошибка PostgreSQL", show_alert=True)
+        return
+    await callback.answer("Статус сохранён")
+    await callback.message.answer(
+        f"Предложение №{proposal_id}: {'одобрено' if status == 'approved' else 'отклонено'}. "
+        "Изменения кода не выполнялись."
+    )
 
 
 @router.callback_query(F.data == "dev_back")
@@ -1837,7 +1946,17 @@ async def developer_action_handler(callback: CallbackQuery) -> None:
             "Для подробного анализа конкретной функции используй «✍️ Задать свой вопрос»."
         )
     elif action in prompts:
-        await developer_answer(callback.message, prompts[action])
+        if action == "improve":
+            evidence = developer_agent.read_source("storage.py", 1, 105)
+            await developer_answer(
+                callback.message,
+                prompts[action] + " Анализируй только предоставленный фрагмент storage.py. "
+                "Укажи подтверждающие строки. Не утверждай, что исправление применено.",
+                evidence=evidence,
+                save_owner_id=callback.from_user.id,
+            )
+        else:
+            await developer_answer(callback.message, prompts[action])
     elif action in ("bash", "ask", "read", "search", "symbols"):
         pending_mode[callback.from_user.id] = "developer_" + action
         instructions = {
