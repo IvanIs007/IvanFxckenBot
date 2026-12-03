@@ -1826,7 +1826,13 @@ async def developer_action_handler(callback: CallbackQuery) -> None:
         "audit": "Найди три наиболее важные проблемы в доступных исходниках. Укажи доказательства, риски и безопасные варианты исправления.",
         "improve": "Предложи одно полезное, небольшое и безопасное улучшение проекта. Укажи файлы, план изменения, риски и тесты. Ничего не применяй.",
     }
-    if action in prompts:
+    if action == "review":
+        await callback.message.answer(developer_agent.project_inventory())
+        await callback.message.answer(
+            "Это проверенный список файлов, без догадок модели. "
+            "Для подробного анализа конкретной функции используй «✍️ Задать свой вопрос»."
+        )
+    elif action in prompts:
         await developer_answer(callback.message, prompts[action])
     elif action in ("bash", "ask"):
         pending_mode[callback.from_user.id] = "developer_question"
