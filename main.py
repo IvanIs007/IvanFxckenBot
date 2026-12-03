@@ -1795,7 +1795,7 @@ async def developer_menu_handler(callback: CallbackQuery) -> None:
     await callback.answer()
     if callback.message:
         await callback.message.answer(
-            "🛠 Разработка / улучшение\\n\\n"
+            "🛠 Разработка / улучшение\n\n"
             "Qwen3:8b читает разрешённые исходники локального проекта. "
             "Команды Bash только предлагает, файлы не изменяет и не выполняет команды.",
             reply_markup=developer_keyboard(),
