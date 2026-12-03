@@ -2447,11 +2447,13 @@ async def chat_handler(message: Message) -> None:
             if not parts or len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
                 await message.answer("Формат: main.py 600")
                 return
-            await message.answer(developer_agent.read_source(parts[0], int(parts[1]) if len(parts) == 2 else 1))
+            excerpt = developer_agent.read_source(parts[0], int(parts[1]) if len(parts) == 2 else 1)
+            for offset in range(0, len(excerpt), 3500):
+                await message.answer(excerpt[offset:offset + 3500])
         elif action == "search":
-            await message.answer(developer_agent.search_source(text))
+            await message.answer(developer_agent.search_source(text)[:3900])
         elif action == "symbols":
-            await message.answer(developer_agent.python_symbols(text.strip()))
+            await message.answer(developer_agent.python_symbols(text.strip())[:3900])
         else:
             evidence = ""
             # Exact file excerpts are preferred over an unrelated whole-project snapshot.
