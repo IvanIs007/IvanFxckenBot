@@ -38,10 +38,48 @@ MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "3000"))
 
 MODEL_OPTIONS = {
-    "free": ("🆓 Free", "openrouter/free"),
-    "luna": ("⚡ GPT-5.6 Luna", "openai/gpt-5.6-luna"),
-    "terra": ("🧠 GPT-5.6 Terra", "openai/gpt-5.6-terra"),
-    "sol": ("🚀 GPT-5.6 Sol", "openai/gpt-5.6-sol"),
+    "free": {
+        "title": "🆓 OpenRouter Free (халява)",
+        "model": "openrouter/free",
+        "tier": "cheap",
+        "input_per_m": 0.0,
+        "output_per_m": 0.0,
+    },
+    "hy4": {
+        "title": "🪙 Hy4 Flash (халява)",
+        "model": "tencent/hy4-flash",
+        "tier": "cheap",
+        "input_per_m": 0.035,
+        "output_per_m": 0.1405,
+    },
+    "seed": {
+        "title": "🪙 Seed 2.0 Mini (халява)",
+        "model": "bytedance-seed/seed-2.0-mini",
+        "tier": "cheap",
+        "input_per_m": 0.10,
+        "output_per_m": 0.40,
+    },
+    "luna": {
+        "title": "⚡ GPT-5.6 Luna (осторожно)",
+        "model": "openai/gpt-5.6-luna",
+        "tier": "medium",
+        "input_per_m": 0.20,
+        "output_per_m": 1.20,
+    },
+    "terra": {
+        "title": "🧠 GPT-5.6 Terra (осторожно)",
+        "model": "openai/gpt-5.6-terra",
+        "tier": "medium",
+        "input_per_m": 1.0,
+        "output_per_m": 6.0,
+    },
+    "sol": {
+        "title": "🚀 GPT-5.6 Sol (дорого)",
+        "model": "openai/gpt-5.6-sol",
+        "tier": "expensive",
+        "input_per_m": 5.0,
+        "output_per_m": 30.0,
+    },
 }
 
 SYSTEM_PROMPT = (
@@ -78,10 +116,26 @@ def ensure_user(user_id: int) -> None:
 
 
 def model_title(model_id: str) -> str:
-    for title, value in MODEL_OPTIONS.values():
-        if value == model_id:
-            return title
+    for item in MODEL_OPTIONS.values():
+        if item["model"] == model_id:
+            return item["title"]
     return model_id
+
+
+def estimate_request_cost(model_key: str, input_tokens: int = 1000, output_tokens: int = 1000) -> float:
+    item = MODEL_OPTIONS[model_key]
+    return (
+        input_tokens * item["input_per_m"] / 1_000_000
+        + output_tokens * item["output_per_m"] / 1_000_000
+    )
+
+
+def price_hint(model_key: str) -> str:
+    item = MODEL_OPTIONS[model_key]
+    if item["tier"] == "cheap" and item["input_per_m"] == 0 and item["output_per_m"] == 0:
+        return "≈ $0 за запрос (бесплатный роутер)"
+    cost = estimate_request_cost(model_key)
+    return f"≈ ${cost:.6f} за ~1000 входных + 1000 выходных токенов"
 
 
 def main_keyboard() -> ReplyKeyboardMarkup:
@@ -104,8 +158,30 @@ def main_keyboard() -> ReplyKeyboardMarkup:
 def models_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=title, callback_data=f"model:{key}")]
-            for key, (title, _) in MODEL_OPTIONS.items()
+            [
+                InlineKeyboardButton(
+                    text=item["title"],
+                    callback_data=f"model:{key}",
+                )
+            ]
+            for key, item in MODEL_OPTIONS.items()
+        ]
+    )
+
+
+def expensive_model_confirm_keyboard(model_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Использовать",
+                    callback_data=f"model_confirm:{model_key}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="model_cancel",
+                ),
+            ]
         ]
     )
 
@@ -292,11 +368,67 @@ async def select_model_handler(callback: CallbackQuery) -> None:
         await callback.answer("Неизвестная модель", show_alert=True)
         return
 
-    title, model_id = MODEL_OPTIONS[key]
-    selected_model[user_id] = model_id
+    item = MODEL_OPTIONS[key]
+    title = item["title"]
+
+    if item["tier"] == "expensive":
+        typical = estimate_request_cost(key, 1000, 1000)
+        longer = estimate_request_cost(key, 5000, 2000)
+        warning = (
+            f"⚠️ {title}\n\n"
+            f"Ориентировочная стоимость:\n"
+            f"• короткий/обычный запрос (~1k вход + 1k выход): ≈ ${typical:.3f}\n"
+            f"• длинный запрос (~5k вход + 2k выход): ≈ ${longer:.3f}\n\n"
+            "Фактическая цена может быть выше: в запрос передаётся история текущего диалога.\n\n"
+            "Переключиться на эту модель?"
+        )
+        await callback.answer()
+        if callback.message:
+            await callback.message.edit_text(
+                warning,
+                reply_markup=expensive_model_confirm_keyboard(key),
+            )
+        return
+
+    selected_model[user_id] = item["model"]
     await callback.answer(f"Выбрано: {title}")
     if callback.message:
-        await callback.message.edit_text(f"Модель переключена на {title}")
+        await callback.message.edit_text(
+            f"Модель переключена на {title}\n{price_hint(key)}"
+        )
+
+
+@router.callback_query(F.data.startswith("model_confirm:"))
+async def confirm_expensive_model_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    user_id = callback.from_user.id
+    ensure_user(user_id)
+
+    key = callback.data.split(":", 1)[1]
+    if key not in MODEL_OPTIONS or MODEL_OPTIONS[key]["tier"] != "expensive":
+        await callback.answer("Неизвестная модель", show_alert=True)
+        return
+
+    item = MODEL_OPTIONS[key]
+    selected_model[user_id] = item["model"]
+    await callback.answer("Модель включена")
+    if callback.message:
+        await callback.message.edit_text(
+            f"✅ Модель переключена на {item['title']}\n"
+            f"{price_hint(key)}"
+        )
+
+
+@router.callback_query(F.data == "model_cancel")
+async def cancel_expensive_model_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    await callback.answer("Отменено")
+    if callback.message:
+        await callback.message.edit_text("Переключение на дорогую модель отменено.")
 
 
 @router.message(F.text == "🧹 Очистить диалог")
