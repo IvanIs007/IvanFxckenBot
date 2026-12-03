@@ -156,3 +156,36 @@ def python_symbols(name: str) -> str:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     ]
     return f"СИМВОЛЫ {name} (первые 65):\n" + "\n".join(items[:65])
+
+
+def related_evidence(topic: str = "developer_proposals", max_chars: int = 10500) -> str:
+    """Gather bounded, line-numbered snippets around matching source lines across files."""
+    topic = topic.strip()[:80]
+    if len(topic) < 3:
+        return "Тема слишком короткая."
+    root = SOURCE_ROOT.resolve()
+    chunks = []
+    remaining = max_chars
+    for name in ALLOWED_FILES:
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        hits = [i for i, line in enumerate(lines) if topic.casefold() in line.casefold()]
+        if not hits:
+            continue
+        chosen = set()
+        for hit in hits[:4]:
+            chosen.update(range(max(0, hit - 7), min(len(lines), hit + 13)))
+        block = "\n".join(f"{i + 1:>5} | {lines[i]}" for i in sorted(chosen))
+        snippet = f"### {name} (совпадений: {len(hits)}; фрагменты):\n{block}\n"
+        if len(snippet) > remaining:
+            snippet = snippet[:remaining] + "\n[ОБРЕЗАНО]"
+        chunks.append(snippet)
+        remaining -= len(snippet)
+        if remaining <= 0:
+            break
+    return "\n".join(chunks) if chunks else f"Совпадений по теме «{topic}» нет. Не выдумывай исходники."
