@@ -1757,6 +1757,9 @@ async def admin_panel_handler(message: Message) -> None:
 def developer_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📂 Изучить проект", callback_data="dev_action:review")],
+        [InlineKeyboardButton(text="📖 Читать файл", callback_data="dev_action:read")],
+        [InlineKeyboardButton(text="🔎 Поиск по коду", callback_data="dev_action:search")],
+        [InlineKeyboardButton(text="🧩 Список функций", callback_data="dev_action:symbols")],
         [InlineKeyboardButton(text="🔍 Найти проблемы", callback_data="dev_action:audit")],
         [InlineKeyboardButton(text="💡 Предложить улучшение", callback_data="dev_action:improve")],
         [InlineKeyboardButton(text="🖥 Помощник Bash", callback_data="dev_action:bash")],
@@ -1765,11 +1768,12 @@ def developer_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-async def developer_answer(message: Message, question: str) -> None:
+async def developer_answer(message: Message, question: str, evidence: str = "") -> None:
     status = await message.answer("🛠 Qwen3:8b изучает локальные исходники (только чтение)…")
     try:
         answer = await ask_local_qwen(
-            developer_agent.developer_messages(question),
+            ([{"role": "user", "content": "Проверенные исходные данные с номерами строк:\n" + evidence[:13500] + "\n\nЗАДАЧА: " + question[:3000]}]
+             if evidence else developer_agent.developer_messages(question)),
             "local/strong",
             developer_agent.DEVELOPER_SYSTEM,
             1600,
@@ -1834,13 +1838,16 @@ async def developer_action_handler(callback: CallbackQuery) -> None:
         )
     elif action in prompts:
         await developer_answer(callback.message, prompts[action])
-    elif action in ("bash", "ask"):
-        pending_mode[callback.from_user.id] = "developer_question"
-        await callback.message.answer(
-            "🖥 Опиши задачу по Bash или Docker." if action == "bash"
-            else "✍️ Задай вопрос о коде или предложи улучшение. "
-                 "Я прочитаю актуальные разрешённые файлы."
-        )
+    elif action in ("bash", "ask", "read", "search", "symbols"):
+        pending_mode[callback.from_user.id] = "developer_" + action
+        instructions = {
+            "bash": "🖥 Опиши задачу по Bash или Docker.",
+            "ask": "✍️ Задай вопрос о коде. Для точного анализа укажи имя файла и номер строки.",
+            "read": "📖 Введи имя файла и начальную строку, например: main.py 600",
+            "search": "🔎 Введи текст для поиска по исходникам, например: ask_local_qwen",
+            "symbols": "🧩 Введи Python-файл для списка функций, например: storage.py",
+        }
+        await callback.message.answer(instructions[action])
 
 
 @router.callback_query(F.data == "admin_create_key")
@@ -2429,11 +2436,30 @@ async def chat_handler(message: Message) -> None:
         )
         return
 
-    if pending_mode.get(user_id) == "developer_question":
+    dev_mode = pending_mode.get(user_id)
+    if dev_mode and dev_mode.startswith("developer_"):
         pending_mode[user_id] = None
         if not is_owner(user_id):
             return
-        await developer_answer(message, text)
+        action = dev_mode.removeprefix("developer_")
+        if action == "read":
+            parts = text.split()
+            if not parts or len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
+                await message.answer("Формат: main.py 600")
+                return
+            await message.answer(developer_agent.read_source(parts[0], int(parts[1]) if len(parts) == 2 else 1))
+        elif action == "search":
+            await message.answer(developer_agent.search_source(text))
+        elif action == "symbols":
+            await message.answer(developer_agent.python_symbols(text.strip()))
+        else:
+            evidence = ""
+            # Exact file excerpts are preferred over an unrelated whole-project snapshot.
+            import re
+            match = re.search(r"\\b([A-Za-z_][A-Za-z0-9_.-]*\\.py)(?:\\s+(\\d+))?", text)
+            if match and match.group(1) in developer_agent.ALLOWED_FILES:
+                evidence = developer_agent.read_source(match.group(1), int(match.group(2) or 1))
+            await developer_answer(message, text, evidence=evidence)
         return
 
     if pending_mode.get(user_id) == "image_prompt":
