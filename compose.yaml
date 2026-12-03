@@ -9,6 +9,12 @@ services:
       - .env
     environment:
       PYTHONUNBUFFERED: "1"
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: isakov_ai
+      POSTGRES_USER: isakov
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   postgres:
     image: pgvector/pgvector:pg17
