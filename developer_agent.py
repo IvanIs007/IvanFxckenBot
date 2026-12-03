@@ -67,3 +67,26 @@ def developer_messages(question: str) -> list[dict]:
     return [
         {"role": "user", "content": "Снимок исходников (только чтение):\n" + project_snapshot() + "\n\nВОПРОС: " + question[:3000]},
     ]
+
+
+def project_inventory() -> str:
+    """Deterministic file inventory: no LLM inference."""
+    root = SOURCE_ROOT.resolve()
+    lines = ["📂 Проверенные файлы проекта (чтение из /project-src):"]
+    for name in ALLOWED_FILES:
+        path = (root / name).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            try:
+                size = path.stat().st_size
+                lines.append(f"✅ {name} ({size} байт)")
+            except OSError:
+                lines.append(f"⚠️ {name}: ошибка чтения метаданных")
+        else:
+            lines.append(f"❌ {name}: недоступен")
+    lines.append(
+        "\nИзвестная архитектура: main.py — aiogram/маршрутизация, "
+        "local_main.py — локальный запуск, storage.py — PostgreSQL, "
+        "compose.yaml — Docker-сервисы, developer_agent.py — анализ исходников. "
+        "Этот список не является полным аудитом функций."
+    )
+    return "\n".join(lines)
