@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import logging
 import os
@@ -40,6 +41,7 @@ RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
+OPENROUTER_VIDEOS_URL = "https://openrouter.ai/api/v1/videos"
 JAMENDO_API_URL = "https://api.jamendo.com/v3.0/tracks/"
 INTERNET_ARCHIVE_SEARCH_URL = "https://archive.org/advancedsearch.php"
 INTERNET_ARCHIVE_METADATA_URL = "https://archive.org/metadata"
@@ -53,6 +55,31 @@ MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "3000"))
 RP_OUTPUT_TOKENS = int(os.getenv("RP_OUTPUT_TOKENS", "6000"))
 RP_SUMMARY_MODEL = (os.getenv("RP_SUMMARY_MODEL") or "deepseek/deepseek-v4.1-flash-1017").strip()
+
+MAX_VIDEO_FILE_BYTES = int(os.getenv("MAX_VIDEO_FILE_BYTES", str(48 * 1024 * 1024)))
+
+VIDEO_MODELS = {
+    "heygen": {
+        "title": "🎞 HeyGen Video",
+        "model": "heygen/heygen-video-1",
+        "durations": [5, 8, 10, 15],
+        "resolution": "480p",
+        "aspect_ratio": "16:9",
+        "generate_audio": True,
+        "price_per_second": 0.018,
+        "price_note": "480p, текущая ориентировочная ставка",
+    },
+    "veo_lite": {
+        "title": "🎬 Veo 3.1 Lite",
+        "model": "google/veo-3.1-lite",
+        "durations": [4, 6, 8],
+        "resolution": "720p",
+        "aspect_ratio": "16:9",
+        "generate_audio": True,
+        "price_per_second": 0.05,
+        "price_note": "720p со звуком",
+    },
+}
 
 MODEL_OPTIONS = {
     "free": {
@@ -204,6 +231,7 @@ selected_model: Dict[int, str] = {}
 pending_mode: Dict[int, str | None] = {}
 dialog_summaries: Dict[int, Dict[str, str]] = {}
 music_downloads: Dict[int, Dict[str, dict]] = {}
+video_drafts: Dict[int, dict] = {}
 
 
 def is_allowed(user_id: int | None) -> bool:
@@ -220,6 +248,7 @@ def ensure_user(user_id: int) -> None:
     pending_mode[user_id] = None
     dialog_summaries[user_id] = {"Диалог 1": ""}
     music_downloads[user_id] = {}
+    video_drafts[user_id] = {}
 
 
 def model_title(model_id: str) -> str:
@@ -296,16 +325,17 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             ],
             [
                 KeyboardButton(text="🖼 Генерация изображений"),
+                KeyboardButton(text="🎬 Генерация видео"),
+            ],
+            [
                 KeyboardButton(text="🎙 Голосовые нейронки"),
-            ],
-            [
                 KeyboardButton(text="🎵 Поиск музыки"),
-                KeyboardButton(text="🧹 Очистить диалог"),
             ],
             [
+                KeyboardButton(text="🧹 Очистить диалог"),
                 KeyboardButton(text="📌 Команды"),
-                KeyboardButton(text="ℹ️ Статус"),
             ],
+            [KeyboardButton(text="ℹ️ Статус")],
         ],
         resize_keyboard=True,
     )
@@ -351,6 +381,47 @@ def roleplay_confirm_keyboard(model_key: str) -> InlineKeyboardMarkup:
                     text="❌ Отмена",
                     callback_data="rp_cancel",
                 ),
+            ]
+        ]
+    )
+
+
+
+def video_models_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=item["title"],
+                    callback_data=f"video_model:{key}",
+                )
+            ]
+            for key, item in VIDEO_MODELS.items()
+        ]
+    )
+
+
+def video_duration_keyboard(model_key: str) -> InlineKeyboardMarkup:
+    item = VIDEO_MODELS[model_key]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{seconds} сек · ≈ ${seconds * item['price_per_second']:.2f}",
+                    callback_data=f"video_duration:{model_key}:{seconds}",
+                )
+            ]
+            for seconds in item["durations"]
+        ]
+    )
+
+
+def video_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Генерировать", callback_data="video_confirm"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data="video_cancel"),
             ]
         ]
     )
@@ -407,6 +478,7 @@ async def install_bot_commands() -> None:
         BotCommand(command="model", description="выбрать модель"),
         BotCommand(command="roleplay", description="ролевые модели с длинной памятью"),
         BotCommand(command="image", description="режим генерации изображений"),
+        BotCommand(command="video", description="генерация видео"),
         BotCommand(command="music", description="умный поиск MP3"),
         BotCommand(command="voice", description="как работают голосовые нейронки"),
         BotCommand(command="clear", description="очистить текущий диалог"),
@@ -1122,6 +1194,7 @@ async def help_handler(message: Message) -> None:
         "/model — выбрать модель текста\n"
         "/roleplay — ролевые модели с длинной памятью\n"
         "/image — генерация изображений\n"
+        "/video — генерация видео\n"
         "/music — умный поиск MP3\n"
         "/voice — как работают голосовые нейронки\n"
         "/clear — очистить текущий диалог\n"
