@@ -41,6 +41,10 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
 YANDEX_MUSIC_API_URL = "https://api.music.yandex.net/search"
+JAMENDO_API_URL = "https://api.jamendo.com/v3.0/tracks/"
+JAMENDO_TEST_CLIENT_ID = "709fa152"
+JAMENDO_CLIENT_ID = (os.getenv("JAMENDO_CLIENT_ID") or JAMENDO_TEST_CLIENT_ID).strip()
+MAX_MUSIC_FILE_BYTES = int(os.getenv("MAX_MUSIC_FILE_BYTES", str(45 * 1024 * 1024)))
 STT_MODEL = (os.getenv("STT_MODEL") or "openai/whisper-large-v3-turbo").strip()
 IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "openai/gpt-image-2.6-flare").strip()
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
@@ -530,6 +534,242 @@ def yandex_music_results_keyboard(results: List[dict], query: str) -> InlineKeyb
         [InlineKeyboardButton(text="🔎 Открыть весь поиск", url=fallback_url)]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def search_jamendo_music(query: str, limit: int = 5) -> List[dict]:
+    params = {
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "limit": limit,
+        "search": query,
+        "audioformat": "mp32",
+        "audiodlformat": "mp32",
+        "order": "relevance",
+        "type": "single albumtrack",
+    }
+
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        response = await client.get(JAMENDO_API_URL, params=params)
+
+    if response.status_code >= 400:
+        raise RuntimeError(f"Jamendo: HTTP {response.status_code}")
+
+    data = response.json()
+    headers = data.get("headers") or {}
+    if headers.get("status") not in {None, "success"}:
+        raise RuntimeError(headers.get("error_message") or "Jamendo API error")
+
+    results = []
+    for track in data.get("results") or []:
+        track_id = str(track.get("id") or "").strip()
+        title = str(track.get("name") or "Без названия").strip()
+        artist = str(track.get("artist_name") or "Неизвестный исполнитель").strip()
+        album = str(track.get("album_name") or "").strip()
+        duration = format_duration((track.get("duration") or 0) * 1000)
+        allowed = bool(track.get("audiodownload_allowed"))
+        download_url = str(track.get("audiodownload") or "").strip()
+        share_url = str(track.get("shareurl") or track.get("shorturl") or "").strip()
+        license_url = str(track.get("license_ccurl") or "").strip()
+
+        if not track_id:
+            continue
+
+        results.append(
+            {
+                "id": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "duration": duration,
+                "download_allowed": allowed and bool(download_url),
+                "download_url": download_url,
+                "share_url": share_url,
+                "license_url": license_url,
+            }
+        )
+
+    return results
+
+
+async def get_jamendo_track(track_id: str) -> dict:
+    params = {
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "id": track_id,
+        "audioformat": "mp32",
+        "audiodlformat": "mp32",
+    }
+
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        response = await client.get(JAMENDO_API_URL, params=params)
+
+    if response.status_code >= 400:
+        raise RuntimeError(f"Jamendo: HTTP {response.status_code}")
+
+    data = response.json()
+    results = data.get("results") or []
+    if not results:
+        raise RuntimeError("Трек Jamendo не найден")
+
+    track = results[0]
+    download_url = str(track.get("audiodownload") or "").strip()
+    if not track.get("audiodownload_allowed") or not download_url:
+        raise RuntimeError("Автор не разрешил скачивание этого трека")
+
+    return {
+        "id": str(track.get("id") or track_id),
+        "title": str(track.get("name") or "track").strip(),
+        "artist": str(track.get("artist_name") or "Unknown").strip(),
+        "download_url": download_url,
+        "share_url": str(track.get("shareurl") or "").strip(),
+    }
+
+
+def safe_filename(text: str) -> str:
+    allowed = []
+    for ch in text:
+        if ch.isalnum() or ch in " ._-()[]":
+            allowed.append(ch)
+        else:
+            allowed.append("_")
+    name = "".join(allowed).strip(" .")
+    return (name[:120] or "track") + ".mp3"
+
+
+async def send_jamendo_mp3(message: Message, track_id: str) -> None:
+    status = await message.answer("⬇️ Загружаю разрешённый MP3…")
+
+    try:
+        track = await get_jamendo_track(track_id)
+
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+            response = await client.get(track["download_url"])
+            response.raise_for_status()
+
+        content_type = (response.headers.get("content-type") or "").lower()
+        audio_bytes = response.content
+
+        if len(audio_bytes) > MAX_MUSIC_FILE_BYTES:
+            raise RuntimeError(
+                f"Файл слишком большой для отправки ботом: {len(audio_bytes) / 1024 / 1024:.1f} MB"
+            )
+
+        if not audio_bytes:
+            raise RuntimeError("Jamendo вернул пустой файл")
+
+        filename = safe_filename(f"{track['artist']} - {track['title']}")
+        file = BufferedInputFile(audio_bytes, filename=filename)
+
+        await status.delete()
+        await message.answer_audio(
+            file,
+            title=track["title"],
+            performer=track["artist"],
+            caption="🎵 MP3 с Jamendo · скачивание разрешено автором",
+        )
+    except Exception as exc:
+        logger.exception("Jamendo MP3 download failed")
+        await status.edit_text(f"Не удалось получить MP3: {exc}")
+
+
+def combined_music_keyboard(
+    yandex_results: List[dict],
+    jamendo_results: List[dict],
+    query: str,
+) -> InlineKeyboardMarkup:
+    rows = []
+
+    for index, item in enumerate(yandex_results[:5], start=1):
+        label = f"Я{index}. {item['artist']} — {item['title']}"
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append([InlineKeyboardButton(text=label, url=item["url"])])
+
+    downloadable = [item for item in jamendo_results if item["download_allowed"]]
+    for index, item in enumerate(downloadable[:5], start=1):
+        label = f"⬇️ MP3 {index}. {item['artist']} — {item['title']}"
+        if len(label) > 60:
+            label = label[:57] + "..."
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"jamendo_mp3:{item['id']}",
+                )
+            ]
+        )
+
+    fallback_url = f"https://music.yandex.ru/search?text={quote(query)}"
+    rows.append(
+        [InlineKeyboardButton(text="🔎 Весь поиск Яндекс Музыки", url=fallback_url)]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_combined_music_results(message: Message, query: str) -> None:
+    status = await message.answer("🎵 Ищу треки и доступные MP3…")
+
+    yandex_results = []
+    jamendo_results = []
+
+    try:
+        yandex_results = await search_yandex_music(query)
+    except Exception:
+        logger.exception("Yandex Music search failed")
+
+    try:
+        jamendo_results = await search_jamendo_music(query)
+    except Exception:
+        logger.exception("Jamendo search failed")
+
+    downloadable = [item for item in jamendo_results if item["download_allowed"]]
+
+    if not yandex_results and not downloadable:
+        fallback_url = f"https://music.yandex.ru/search?text={quote(query)}"
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔎 Искать в Яндекс Музыке", url=fallback_url)]
+            ]
+        )
+        await status.edit_text(
+            f"По запросу «{query}» готовых вариантов не нашлось.",
+            reply_markup=keyboard,
+        )
+        return
+
+    lines = [f"🎵 Результаты по запросу «{query}»:", ""]
+
+    if yandex_results:
+        lines.append("Яндекс Музыка:")
+        for index, item in enumerate(yandex_results[:5], start=1):
+            meta = []
+            if item["album"]:
+                meta.append(item["album"])
+            if item["duration"]:
+                meta.append(item["duration"])
+            suffix = f" · {' · '.join(meta)}" if meta else ""
+            lines.append(f"Я{index}. {item['artist']} — {item['title']}{suffix}")
+        lines.append("")
+
+    if downloadable:
+        lines.append("Готовые MP3, которые автор разрешил скачивать:")
+        for index, item in enumerate(downloadable[:5], start=1):
+            meta = []
+            if item["album"]:
+                meta.append(item["album"])
+            if item["duration"]:
+                meta.append(item["duration"])
+            suffix = f" · {' · '.join(meta)}" if meta else ""
+            lines.append(f"MP3 {index}. {item['artist']} — {item['title']}{suffix}")
+        lines.append("")
+        lines.append("Нажми ⬇️ MP3, и бот сам скачает файл и пришлёт его в Telegram.")
+    else:
+        lines.append("Разрешённых для скачивания MP3 по этому запросу не найдено.")
+
+    await status.edit_text(
+        "\n".join(lines),
+        reply_markup=combined_music_keyboard(yandex_results, jamendo_results, query),
+    )
 
 
 async def send_yandex_music_results(message: Message, query: str) -> None:
@@ -1200,15 +1440,31 @@ async def music_search_handler(message: Message, command: CommandObject | None =
 
     if args:
         pending_mode[user_id] = None
-        await send_yandex_music_results(message, args)
+        await send_combined_music_results(message, args)
         return
 
     pending_mode[user_id] = "music_search"
     await message.answer(
         "🎵 Поиск Яндекс Музыки включён.\n\n"
         "Отправь название трека, исполнителя или оба сразу. "
-        "Я покажу несколько готовых вариантов и дам ссылку сразу на каждый найденный трек."
+        "Я покажу варианты из Яндекс Музыки и, если найду разрешённую загрузку, "
+        "дам кнопку ⬇️ MP3, которая пришлёт готовый файл прямо сюда."
     )
+
+
+@router.callback_query(F.data.startswith("jamendo_mp3:"))
+async def jamendo_mp3_handler(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+
+    track_id = callback.data.split(":", 1)[1].strip()
+    if not track_id.isdigit():
+        await callback.answer("Некорректный трек", show_alert=True)
+        return
+
+    await callback.answer("Загружаю MP3…")
+    if callback.message:
+        await send_jamendo_mp3(callback.message, track_id)
 
 
 @router.message(Command("voice"))
@@ -1290,7 +1546,7 @@ async def chat_handler(message: Message) -> None:
 
     if pending_mode.get(user_id) == "music_search":
         pending_mode[user_id] = None
-        await send_yandex_music_results(message, text)
+        await send_combined_music_results(message, text)
         return
 
     await process_prompt(message, user_id, text)
