@@ -1242,12 +1242,18 @@ async def summarize_roleplay_memory(user_id: int, dialog_name: str, model_cfg: d
     )
 
     try:
-        new_summary = await ask_openrouter(
-            memory_input,
-            RP_SUMMARY_MODEL,
-            system_prompt=summary_prompt,
-            max_tokens=2500,
-        )
+        if model_cfg.get("local_style"):
+            # Never bill OpenRouter for background memory of the local model.
+            new_summary = await ask_local_qwen(
+                memory_input, "local/strong", summary_prompt, 1100,
+            )
+        else:
+            new_summary = await ask_openrouter(
+                memory_input,
+                RP_SUMMARY_MODEL,
+                system_prompt=summary_prompt,
+                max_tokens=2500,
+            )
     except Exception:
         logger.exception("Roleplay memory summarization failed")
         return
@@ -1325,7 +1331,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             model_id,
             system_prompt=system_prompt,
             max_tokens=output_tokens,
-            allow_cloud_fallback=is_owner(user_id),
+            allow_cloud_fallback=is_owner(user_id) and not (rp_cfg and rp_cfg.get("local_style")),
         )
     except Exception as exc:
         logger.exception("AI request failed")
@@ -1835,8 +1841,7 @@ async def developer_answer(
         )
         return
     await status.edit_text("🛠 Анализ завершён. Ответ ниже.")
-    for start in range(0, len(answer), 3500):
-        await message.answer(answer[start:start + 3500])
+    await send_long(message, answer)
     if save_owner_id is not None and is_owner(save_owner_id):
         try:
             title = next((line.strip("# * ") for line in answer.splitlines() if line.strip()), "Предложение Qwen")
