@@ -1176,6 +1176,13 @@ def roleplay_system_prompt(user_id: int, dialog_name: str) -> str:
 
 
 async def process_prompt(message: Message, user_id: int, text: str) -> None:
+    if not user_has_model(user_id, selected_model[user_id]):
+        await message.answer(
+            "🔒 У вас нет ключа доступа к выбранной модели. Открой «🧠 Модель» "
+            "и выбери модель, к которой у вас есть доступ."
+        )
+        return
+
     name = active_dialog[user_id]
     history = dialogs[user_id][name]
     history.append({"role": "user", "content": text})
@@ -1943,6 +1950,9 @@ async def video_duration_handler(callback: CallbackQuery) -> None:
     if key not in VIDEO_MODELS or seconds not in VIDEO_MODELS[key]["durations"]:
         await callback.answer("Эта длительность не поддерживается", show_alert=True)
         return
+    if not user_has_model(user_id, VIDEO_MODELS[key]["model"]):
+        await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
+        return
 
     video_drafts[user_id] = {"model_key": key, "duration": seconds}
     pending_mode[user_id] = "video_prompt"
@@ -2015,6 +2025,10 @@ async def image_mode_handler(message: Message, command: CommandObject | None = N
         return
 
     ensure_user(user_id)
+    if not user_has_model(user_id, IMAGE_MODEL):
+        await message.answer("🔒 У вас нет ключа доступа к модели генерации изображений.")
+        return
+
     args = (command.args or "").strip() if command else ""
     if args:
         pending_mode[user_id] = None
