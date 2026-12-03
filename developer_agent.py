@@ -17,12 +17,12 @@ ALLOWED_FILES = (
     ".env.example",
     "README.md",
 )
-MAX_FILE_CHARS = 14000
-MAX_CONTEXT_CHARS = 42000
+MAX_FILE_CHARS = 2200
+MAX_CONTEXT_CHARS = 10500
 
 DEVELOPER_SYSTEM = """Ты Исаков AI, локальная Qwen, выступающая помощником разработчика.
 Ты НЕ обладаешь сознанием и НЕ имеешь доступа к терминалу или GitHub API.
-Твой источник — только приложенные фрагменты актуальных локальных файлов проекта.
+Твой источник — только приложенные фрагменты актуальных локальных файлов проекта.\nПеречисляй только файлы, явно указанные в манифесте. Если файлов или доказательств недостаточно, скажи об этом.\nНе придумывай frontend, app.py, config.py, database.py и API-эндпоинты.
 Если фрагмент обрезан, скажи об этом. Не выдавай предложения за выполненные изменения.
 Помогай с Python, aiogram, Docker, Ollama, PostgreSQL и Bash.
 При анализе указывай конкретные файлы и функции, объясняй причины ошибок.
@@ -36,7 +36,12 @@ Bash-команды только предлагай текстом. НИКОГД
 
 def project_snapshot() -> str:
     root = SOURCE_ROOT.resolve()
-    chunks = []
+    chunks = [
+        "ФАКТИЧЕСКИЙ МАНИФЕСТ ПРОЕКТА: " + ", ".join(ALLOWED_FILES),
+        "ВАЖНО: app.py, config.py, database.py, api.js, frontend/ не являются "
+        "файлами этого проекта. Не упоминай их как существующие.",
+        "Ниже идут ограниченные фрагменты реальных файлов, не полный код.",
+    ]
     remaining = MAX_CONTEXT_CHARS
     for name in ALLOWED_FILES:
         path = (root / name).resolve()
@@ -60,6 +65,5 @@ def project_snapshot() -> str:
 
 def developer_messages(question: str) -> list[dict]:
     return [
-        {"role": "user", "content": "Снимок исходников (только чтение):\n" + project_snapshot()},
-        {"role": "user", "content": question[:5000]},
+        {"role": "user", "content": "Снимок исходников (только чтение):\n" + project_snapshot() + "\n\nВОПРОС: " + question[:3000]},
     ]
