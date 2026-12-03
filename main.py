@@ -6,8 +6,10 @@ from typing import Dict, List
 
 import httpx
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -36,7 +38,9 @@ RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
+OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
 STT_MODEL = (os.getenv("STT_MODEL") or "openai/whisper-large-v3-turbo").strip()
+IMAGE_MODEL = (os.getenv("IMAGE_MODEL") or "openai/gpt-image-2.6-flare").strip()
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "24"))
 MAX_OUTPUT_TOKENS = int(os.getenv("MAX_OUTPUT_TOKENS", "3000"))
 
@@ -103,6 +107,7 @@ dp.include_router(router)
 dialogs: Dict[int, Dict[str, List[dict]]] = {}
 active_dialog: Dict[int, str] = {}
 selected_model: Dict[int, str] = {}
+pending_mode: Dict[int, str | None] = {}
 
 
 def is_allowed(user_id: int | None) -> bool:
@@ -116,6 +121,7 @@ def ensure_user(user_id: int) -> None:
     dialogs[user_id] = {"Диалог 1": []}
     active_dialog[user_id] = "Диалог 1"
     selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
+    pending_mode[user_id] = None
 
 
 def model_title(model_id: str) -> str:
@@ -150,10 +156,14 @@ def main_keyboard() -> ReplyKeyboardMarkup:
             ],
             [
                 KeyboardButton(text="🧠 Модель"),
-                KeyboardButton(text="🧹 Очистить диалог"),
+                KeyboardButton(text="🖼 Генерация изображений"),
             ],
             [
                 KeyboardButton(text="🎙 Голосовые нейронки"),
+                KeyboardButton(text="🧹 Очистить диалог"),
+            ],
+            [
+                KeyboardButton(text="📌 Команды"),
                 KeyboardButton(text="ℹ️ Статус"),
             ],
         ],
@@ -216,6 +226,21 @@ def public_base_url() -> str:
     if RENDER_EXTERNAL_HOSTNAME:
         return f"https://{RENDER_EXTERNAL_HOSTNAME}"
     return ""
+
+
+async def install_bot_commands() -> None:
+    commands = [
+        BotCommand(command="start", description="запустить бота и открыть меню"),
+        BotCommand(command="newdialog", description="создать новый диалог"),
+        BotCommand(command="dialogs", description="список и выбор диалога"),
+        BotCommand(command="model", description="выбрать модель"),
+        BotCommand(command="image", description="режим генерации изображений"),
+        BotCommand(command="voice", description="как работают голосовые нейронки"),
+        BotCommand(command="clear", description="очистить текущий диалог"),
+        BotCommand(command="status", description="состояние бота и текущего диалога"),
+        BotCommand(command="help", description="список кнопок и команд"),
+    ]
+    await bot.set_my_commands(commands)
 
 
 async def ask_openrouter(messages: List[dict], model: str) -> str:
@@ -322,6 +347,61 @@ async def transcribe_voice(file_id: str) -> tuple[str, float | None]:
     return transcript, cost
 
 
+async def generate_image(prompt: str) -> tuple[bytes, str, float | None, str]:
+    payload = {
+        "model": IMAGE_MODEL,
+        "prompt": prompt,
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "X-Title": "IvanFxckenBot",
+    }
+
+    async with httpx.AsyncClient(timeout=240) as client:
+        response = await client.post(OPENROUTER_IMAGES_URL, json=payload, headers=headers)
+
+    if response.status_code >= 400:
+        try:
+            error_data = response.json()
+            detail = (
+                error_data.get("error", {}).get("message")
+                or error_data.get("message")
+                or response.text
+            )
+        except Exception:
+            detail = response.text
+
+        logger.error("OpenRouter image error %s: %s", response.status_code, detail)
+        raise RuntimeError(
+            f"Генерация изображения: {response.status_code} — {detail[:500]}"
+        )
+
+    data = response.json()
+    images = data.get("data") or []
+    if not images or not images[0].get("b64_json"):
+        raise RuntimeError("OpenRouter не вернул изображение")
+
+    image_info = images[0]
+    media_type = image_info.get("media_type") or "image/png"
+    image_bytes = base64.b64decode(image_info["b64_json"])
+
+    ext = "png"
+    if "jpeg" in media_type or "jpg" in media_type:
+        ext = "jpg"
+    elif "webp" in media_type:
+        ext = "webp"
+
+    usage = data.get("usage") or {}
+    cost = usage.get("cost")
+    try:
+        cost = float(cost) if cost is not None else None
+    except (TypeError, ValueError):
+        cost = None
+
+    return image_bytes, media_type, cost, ext
+
+
 async def process_prompt(message: Message, user_id: int, text: str) -> None:
     name = active_dialog[user_id]
     history = dialogs[user_id][name]
@@ -352,6 +432,39 @@ async def send_long(message: Message, text: str) -> None:
         await message.answer(text[start : start + chunk_size])
 
 
+async def start_image_mode(message: Message, user_id: int) -> None:
+    pending_mode[user_id] = "image_prompt"
+    await message.answer(
+        "🖼 Режим генерации изображений включён.\n\n"
+        "Отправь одним сообщением описание картинки.\n"
+        f"Модель изображения: {IMAGE_MODEL}\n\n"
+        "Пример: кот в киберпанк-городе ночью, неон, дождь, cinematic"
+    )
+
+
+async def generate_and_send_image(message: Message, prompt: str) -> None:
+    status = await message.answer("🖼 Генерирую изображение…")
+
+    try:
+        image_bytes, media_type, cost, ext = await generate_image(prompt)
+    except Exception as exc:
+        logger.exception("Image generation failed")
+        await status.edit_text(f"Ошибка генерации изображения: {exc}")
+        return
+
+    await status.delete()
+
+    file = BufferedInputFile(image_bytes, filename=f"generated.{ext}")
+    caption = f"🖼 Готово\nМодель: {IMAGE_MODEL}"
+    if cost is not None:
+        caption += f"\n💰 Генерация: ${cost:.6f}"
+
+    if media_type in {"image/png", "image/jpeg", "image/jpg"}:
+        await message.answer_photo(file, caption=caption)
+    else:
+        await message.answer_document(file, caption=caption)
+
+
 @router.message(CommandStart())
 async def start_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -362,9 +475,33 @@ async def start_handler(message: Message) -> None:
     await message.answer(
         "Исаков AI запущен.\n\n"
         f"Активный диалог: {active_dialog[user_id]}\n"
-        f"Модель: {model_title(selected_model[user_id])}\n\n"
-        "Пиши сообщение обычным текстом.",
+        f"Модель: {model_title(selected_model[user_id])}\n"
+        f"Image-модель: {IMAGE_MODEL}\n\n"
+        "Пиши сообщение обычным текстом или отправляй голосовое.",
         reply_markup=main_keyboard(),
+    )
+
+
+@router.message(Command("help"))
+@router.message(F.text == "📌 Команды")
+async def help_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    await message.answer(
+        "📌 Команды и кнопки:\n\n"
+        "/start — главное меню\n"
+        "/newdialog — создать новый диалог\n"
+        "/dialogs — показать мои диалоги\n"
+        "/model — выбрать модель текста\n"
+        "/image — генерация изображений\n"
+        "/voice — как работают голосовые нейронки\n"
+        "/clear — очистить текущий диалог\n"
+        "/status — состояние бота\n"
+        "/help — эта справка\n\n"
+        "Кнопки под сообщением дублируют основные действия."
     )
 
 
@@ -380,11 +517,15 @@ async def status_handler(message: Message) -> None:
     await message.answer(
         f"Диалог: {active_dialog[user_id]}\n"
         f"Модель: {model_title(selected_model[user_id])}\n"
+        f"Image-модель: {IMAGE_MODEL}\n"
+        f"Voice-модель: {STT_MODEL}\n"
         f"Сообщений в контексте: {len(history)} / {MAX_HISTORY_MESSAGES}\n"
+        f"Режим: {pending_mode.get(user_id) or 'обычный'}\n"
         "Хранилище: RAM (до перезапуска Render)"
     )
 
 
+@router.message(Command("newdialog"))
 @router.message(F.text == "➕ Новый диалог")
 async def new_dialog_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -399,9 +540,11 @@ async def new_dialog_handler(message: Message) -> None:
     name = f"Диалог {number}"
     dialogs[user_id][name] = []
     active_dialog[user_id] = name
+    pending_mode[user_id] = None
     await message.answer(f"Создан и выбран: {name}")
 
 
+@router.message(Command("dialogs"))
 @router.message(F.text == "📂 Мои диалоги")
 async def list_dialogs_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -432,6 +575,7 @@ async def select_dialog_handler(callback: CallbackQuery) -> None:
         return
 
     active_dialog[user_id] = name
+    pending_mode[user_id] = None
     await callback.answer(f"Выбран {name}")
     if callback.message:
         await callback.message.edit_text(
@@ -440,6 +584,7 @@ async def select_dialog_handler(callback: CallbackQuery) -> None:
         )
 
 
+@router.message(Command("model"))
 @router.message(F.text == "🧠 Модель")
 async def model_menu_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -529,6 +674,7 @@ async def cancel_expensive_model_handler(callback: CallbackQuery) -> None:
         await callback.message.edit_text("Переключение на дорогую модель отменено.")
 
 
+@router.message(Command("clear"))
 @router.message(F.text == "🧹 Очистить диалог")
 async def clear_dialog_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -538,9 +684,11 @@ async def clear_dialog_handler(message: Message) -> None:
     ensure_user(user_id)
     name = active_dialog[user_id]
     dialogs[user_id][name] = []
+    pending_mode[user_id] = None
     await message.answer(f"{name} очищен.")
 
 
+@router.message(Command("voice"))
 @router.message(F.text == "🎙 Голосовые нейронки")
 async def voice_info_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -554,6 +702,23 @@ async def voice_info_handler(message: Message) -> None:
         "покажу получившийся текст и передам его выбранной нейросети "
         "как обычный запрос в текущем диалоге."
     )
+
+
+@router.message(Command("image"))
+@router.message(F.text == "🖼 Генерация изображений")
+async def image_mode_handler(message: Message, command: CommandObject | None = None) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+
+    ensure_user(user_id)
+    args = (command.args or "").strip() if command else ""
+    if args:
+        pending_mode[user_id] = None
+        await generate_and_send_image(message, args)
+        return
+
+    await start_image_mode(message, user_id)
 
 
 @router.message(F.voice)
@@ -595,6 +760,11 @@ async def chat_handler(message: Message) -> None:
     if not text:
         return
 
+    if pending_mode.get(user_id) == "image_prompt":
+        pending_mode[user_id] = None
+        await generate_and_send_image(message, text)
+        return
+
     await process_prompt(message, user_id, text)
 
 
@@ -604,8 +774,8 @@ async def unsupported_handler(message: Message) -> None:
     if not is_allowed(user_id):
         return
     await message.answer(
-        "Сейчас поддерживаются текстовые и голосовые сообщения. "
-        "Файлы, изображения и постоянную память добавим следующим этапом."
+        "Сейчас поддерживаются текстовые, голосовые сообщения и генерация изображений. "
+        "Файлы и постоянную память добавим следующим этапом."
     )
 
 
@@ -625,6 +795,7 @@ async def lifespan(app: FastAPI):
         allowed_updates=dp.resolve_used_update_types(),
         drop_pending_updates=False,
     )
+    await install_bot_commands()
     logger.info("Telegram webhook registered: %s", webhook_url)
 
     yield
