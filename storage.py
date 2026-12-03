@@ -45,6 +45,51 @@ async def connect():
             CREATE INDEX IF NOT EXISTS developer_proposals_owner_id_idx
             ON developer_proposals(owner_id, id DESC)
         """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS roleplay_examples (
+                id BIGSERIAL PRIMARY KEY,
+                owner_id BIGINT NOT NULL,
+                prompt TEXT NOT NULL,
+                response TEXT NOT NULL,
+                source_model TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        await con.execute("""
+            CREATE INDEX IF NOT EXISTS roleplay_examples_owner_idx
+            ON roleplay_examples(owner_id, id DESC)
+        """)
+
+
+async def save_roleplay_example(owner_id: int, prompt: str, response: str, source_model: str) -> None:
+    """Save owner-only cloud RP examples for retrieval, not model weight training."""
+    if pool is None:
+        return
+    async with pool.acquire() as con:
+        await con.execute(
+            """INSERT INTO roleplay_examples(owner_id, prompt, response, source_model)
+               VALUES ($1, $2, $3, $4)""",
+            owner_id, prompt[:1800], response[:3000], source_model[:120],
+        )
+        await con.execute(
+            """DELETE FROM roleplay_examples WHERE id IN (
+                 SELECT id FROM roleplay_examples WHERE owner_id=$1
+                 ORDER BY id DESC OFFSET 150
+               )""", owner_id,
+        )
+
+
+async def load_roleplay_examples(owner_id: int, limit: int = 50):
+    if pool is None:
+        return []
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT prompt, response, source_model FROM roleplay_examples
+               WHERE owner_id=$1 ORDER BY id DESC LIMIT $2""",
+            owner_id, min(limit, 100),
+        )
+
+
 
 async def create_dev_proposal(owner_id: int, title: str, content: str, evidence: str = "") -> int:
     if pool is None:
