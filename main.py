@@ -407,7 +407,7 @@ async def install_bot_commands() -> None:
         BotCommand(command="model", description="выбрать модель"),
         BotCommand(command="roleplay", description="ролевые модели с длинной памятью"),
         BotCommand(command="image", description="режим генерации изображений"),
-        BotCommand(command="music", description="поиск в Яндекс Музыке"),
+        BotCommand(command="music", description="умный поиск MP3"),
         BotCommand(command="voice", description="как работают голосовые нейронки"),
         BotCommand(command="clear", description="очистить текущий диалог"),
         BotCommand(command="status", description="состояние бота и текущего диалога"),
@@ -1122,7 +1122,7 @@ async def help_handler(message: Message) -> None:
         "/model — выбрать модель текста\n"
         "/roleplay — ролевые модели с длинной памятью\n"
         "/image — генерация изображений\n"
-        "/music — поиск в Яндекс Музыке\n"
+        "/music — умный поиск MP3\n"
         "/voice — как работают голосовые нейронки\n"
         "/clear — очистить текущий диалог\n"
         "/status — состояние бота\n"
