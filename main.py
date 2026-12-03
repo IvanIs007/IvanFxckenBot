@@ -620,6 +620,8 @@ def choose_local_model(messages: List[dict], model: str) -> str:
         return LOCAL_BALANCED
     if model == "local/strong":
         return LOCAL_STRONG
+    if model == "local/roleplay":
+        return LOCAL_STRONG
 
     # Conservative heuristic routing, not a model-quality evaluator.
     latest = str(messages[-1].get("content", "")) if messages else ""
@@ -644,7 +646,10 @@ async def ask_local_qwen(
         "model": actual_model,
         "messages": [{"role": "system", "content": system_prompt}] + messages,
         "stream": False,
-        "options": {"num_predict": max_tokens},
+        "options": {
+            "num_predict": max_tokens,
+            "num_ctx": 8192 if model == "local/roleplay" else 4096,
+        },
         "keep_alive": "5m",
     }
     async with httpx.AsyncClient(timeout=LOCAL_TIMEOUT) as client:
