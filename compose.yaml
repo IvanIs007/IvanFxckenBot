@@ -1,0 +1,30 @@
+services:
+  isakov-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.local
+    container_name: isakov-ai
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PYTHONUNBUFFERED: "1"
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: isakov-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: isakov_ai
+      POSTGRES_USER: isakov
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U isakov -d isakov_ai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  postgres_data:
