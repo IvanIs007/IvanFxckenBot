@@ -7,6 +7,7 @@ from pathlib import Path
 
 SOURCE_ROOT = Path("/project-src")
 ALLOWED_FILES = (
+    "developer_agent.py",
     "main.py",
     "local_main.py",
     "storage.py",
@@ -90,3 +91,68 @@ def project_inventory() -> str:
         "Этот список не является полным аудитом функций."
     )
     return "\n".join(lines)
+
+
+import ast
+import re
+
+MAX_LINES = 105
+MAX_SEARCH_RESULTS = 18
+
+
+def read_source(name: str, start: int = 1, count: int = MAX_LINES) -> str:
+    """Return bounded, line-numbered source from an explicit allowlist."""
+    if name not in ALLOWED_FILES:
+        return "❌ Файл не входит в список разрешённых."
+    path = (SOURCE_ROOT.resolve() / name).resolve()
+    if not path.is_relative_to(SOURCE_ROOT.resolve()) or not path.is_file():
+        return f"❌ {name}: файл недоступен."
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return f"❌ {name}: ошибка чтения."
+    start = max(1, min(int(start), max(1, len(lines))))
+    count = max(1, min(int(count), MAX_LINES))
+    end = min(len(lines), start + count - 1)
+    snippet = "\n".join(f"{i + 1:>5} | {lines[i]}" for i in range(start - 1, end))
+    return f"ФАЙЛ {name}, строки {start}–{end} из {len(lines)}:\n{snippet}"
+
+
+def search_source(term: str) -> str:
+    """Literal, case-insensitive search; no regex or shell."""
+    term = term.strip()[:100]
+    if len(term) < 2:
+        return "Укажи строку для поиска (не менее двух символов)."
+    found = []
+    for name in ALLOWED_FILES:
+        path = (SOURCE_ROOT.resolve() / name).resolve()
+        if not path.is_relative_to(SOURCE_ROOT.resolve()) or not path.is_file():
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for index, line in enumerate(lines, 1):
+            if term.casefold() in line.casefold():
+                found.append(f"{name}:{index}: {line.strip()[:140]}")
+                if len(found) >= MAX_SEARCH_RESULTS:
+                    return "НАЙДЕННЫЕ СОВПАДЕНИЯ (список ограничен):\n" + "\n".join(found)
+    return "НАЙДЕННЫЕ СОВПАДЕНИЯ:\n" + "\n".join(found) if found else "Совпадений нет."
+
+
+def python_symbols(name: str) -> str:
+    if name not in ALLOWED_FILES or not name.endswith(".py"):
+        return "Выбери разрешённый Python-файл."
+    path = (SOURCE_ROOT.resolve() / name).resolve()
+    if not path.is_relative_to(SOURCE_ROOT.resolve()) or not path.is_file():
+        return "Файл недоступен."
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (SyntaxError, OSError, UnicodeError) as exc:
+        return f"Ошибка анализа AST: {type(exc).__name__}"
+    items = [
+        f"{name}:{node.lineno} {type(node).__name__} {node.name}"
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    return f"СИМВОЛЫ {name} (первые 65):\n" + "\n".join(items[:65])
