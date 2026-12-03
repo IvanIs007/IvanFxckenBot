@@ -563,6 +563,8 @@ async def install_bot_commands() -> None:
         BotCommand(command="voice", description="как работают голосовые нейронки"),
         BotCommand(command="clear", description="очистить текущий диалог"),
         BotCommand(command="status", description="состояние бота и текущего диалога"),
+        BotCommand(command="key", description="ввести ключ доступа"),
+        BotCommand(command="admin", description="админ-панель владельца"),
         BotCommand(command="help", description="список кнопок и команд"),
     ]
     await bot.set_my_commands(commands)
@@ -1379,7 +1381,15 @@ async def generate_and_send_image(message: Message, prompt: str) -> None:
 @router.message(CommandStart())
 async def start_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
+    if user_id is None:
+        return
+
     if not is_allowed(user_id):
+        await message.answer(
+            "🔒 Доступ к моделям закрыт.\n\n"
+            "Нажми «🔑 Ввести ключ доступа» и отправь ключ, который выдал администратор.",
+            reply_markup=locked_keyboard(),
+        )
         return
 
     ensure_user(user_id)
@@ -1389,7 +1399,7 @@ async def start_handler(message: Message) -> None:
         f"Модель: {model_title(selected_model[user_id])}\n"
         f"Image-модель: {IMAGE_MODEL}\n\n"
         "Пиши сообщение обычным текстом или отправляй голосовое.",
-        reply_markup=main_keyboard(),
+        reply_markup=main_keyboard(user_id),
     )
 
 
@@ -1414,6 +1424,8 @@ async def help_handler(message: Message) -> None:
         "/voice — как работают голосовые нейронки\n"
         "/clear — очистить текущий диалог\n"
         "/status — состояние бота\n"
+        "/key — ввести ключ доступа\n"
+        "/admin — админ-панель владельца\n"
         "/help — эта справка\n\n"
         "Кнопки под сообщением дублируют основные действия."
     )
@@ -1498,6 +1510,104 @@ async def select_dialog_handler(callback: CallbackQuery) -> None:
             f"Активный диалог: {name}",
             reply_markup=dialogs_keyboard(user_id),
         )
+
+
+@router.message(Command("key"))
+@router.message(F.text == "🔑 Ввести ключ доступа")
+async def access_key_prompt_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if user_id is None:
+        return
+
+    pending_mode[user_id] = "access_key"
+    await message.answer(
+        "🔑 Отправь ключ доступа одним сообщением.\n"
+        "После активации откроется модель, для которой администратор создал этот ключ."
+    )
+
+
+@router.message(Command("admin"))
+@router.message(F.text == "🔐 Админ-панель")
+async def admin_panel_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_owner(user_id):
+        return
+
+    ensure_user(user_id)
+    await message.answer(
+        "🔐 Админ-панель\n\n"
+        "Здесь можно создать одноразовый ключ доступа к конкретной текстовой или ролевой модели.",
+        reply_markup=admin_panel_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "admin_create_key")
+async def admin_create_key_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        return
+
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            "Выбери модель, доступ к которой будет выдавать новый ключ:",
+            reply_markup=admin_models_keyboard(),
+        )
+
+
+@router.callback_query(F.data.startswith("admin_grant:"))
+async def admin_grant_model_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        return
+
+    access_key = callback.data.split(":", 1)[1]
+    item = all_access_models().get(access_key)
+    if not item:
+        await callback.answer("Модель не найдена", show_alert=True)
+        return
+
+    code = generate_access_code()
+    access_keys[code] = {
+        "access_key": access_key,
+        "model_id": item["model"],
+        "title": item["title"],
+        "created_by": callback.from_user.id,
+        "redeemed_by": None,
+    }
+
+    await callback.answer("Ключ создан")
+    if callback.message:
+        await callback.message.edit_text(
+            f"🔑 Новый ключ доступа\n\n"
+            f"Модель: {item['title']}\n"
+            f"Ключ: <code>{code}</code>\n\n"
+            "Ключ одноразовый: первый пользователь, который его активирует, "
+            "получит постоянный доступ к этой модели в текущем хранилище бота.",
+            parse_mode="HTML",
+            reply_markup=admin_panel_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "admin_list_keys")
+async def admin_list_keys_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        return
+
+    await callback.answer()
+    if not access_keys:
+        text = "📋 Ключей пока нет."
+    else:
+        lines = ["📋 Ключи доступа:", ""]
+        for code, info in list(access_keys.items())[-20:]:
+            state = (
+                f"использован Telegram ID {info['redeemed_by']}"
+                if info.get("redeemed_by")
+                else "свободен"
+            )
+            lines.append(f"• {code} — {info['title']} — {state}")
+        text = "\n".join(lines)
+
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=admin_panel_keyboard())
 
 
 @router.message(Command("model"))
