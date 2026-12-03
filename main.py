@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 from typing import Dict, List
@@ -233,9 +234,50 @@ dialog_summaries: Dict[int, Dict[str, str]] = {}
 music_downloads: Dict[int, Dict[str, dict]] = {}
 video_drafts: Dict[int, dict] = {}
 
+# Access-control state. Owner always has full access.
+# Guest keys and redeemed grants currently live in RAM together with dialogs.
+access_keys: Dict[str, dict] = {}
+user_model_access: Dict[int, set[str]] = {}
+admin_key_drafts: Dict[int, str] = {}
+
+
+def is_owner(user_id: int | None) -> bool:
+    return user_id == ALLOWED_TELEGRAM_ID
+
 
 def is_allowed(user_id: int | None) -> bool:
-    return user_id == ALLOWED_TELEGRAM_ID
+    if user_id is None:
+        return False
+    return is_owner(user_id) or bool(user_model_access.get(user_id))
+
+
+def all_access_models() -> Dict[str, dict]:
+    combined = {}
+    for key, item in MODEL_OPTIONS.items():
+        combined[f"text:{key}"] = item
+    for key, item in RP_MODEL_OPTIONS.items():
+        combined[f"rp:{key}"] = item
+    return combined
+
+
+def access_model_id(access_key: str) -> str | None:
+    item = all_access_models().get(access_key)
+    return item["model"] if item else None
+
+
+def user_has_model(user_id: int, model_id: str) -> bool:
+    if is_owner(user_id):
+        return True
+    return model_id in user_model_access.get(user_id, set())
+
+
+def guest_has_any_access(user_id: int) -> bool:
+    return bool(user_model_access.get(user_id))
+
+
+def generate_access_code() -> str:
+    # Human-friendly enough to paste, but not guessable in practice.
+    return "ISK-" + secrets.token_urlsafe(18).replace("_", "").replace("-", "").upper()[:24]
 
 
 def ensure_user(user_id: int) -> None:
@@ -244,7 +286,11 @@ def ensure_user(user_id: int) -> None:
 
     dialogs[user_id] = {"Диалог 1": []}
     active_dialog[user_id] = "Диалог 1"
-    selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
+    if is_owner(user_id):
+        selected_model[user_id] = DEFAULT_MODEL or "openrouter/free"
+    else:
+        granted = list(user_model_access.get(user_id, set()))
+        selected_model[user_id] = granted[0] if granted else DEFAULT_MODEL or "openrouter/free"
     pending_mode[user_id] = None
     dialog_summaries[user_id] = {"Диалог 1": ""}
     music_downloads[user_id] = {}
@@ -312,32 +358,66 @@ def price_hint(model_key: str) -> str:
     return f"≈ ${cost:.6f} за ~1000 входных + 1000 выходных токенов"
 
 
-def main_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text="➕ Новый диалог"),
-                KeyboardButton(text="📂 Мои диалоги"),
-            ],
-            [
-                KeyboardButton(text="🧠 Модель"),
-                KeyboardButton(text="🎭 Ролевые нейронки"),
-            ],
-            [
-                KeyboardButton(text="🖼 Генерация изображений"),
-                KeyboardButton(text="🎬 Генерация видео"),
-            ],
-            [
-                KeyboardButton(text="🎙 Голосовые нейронки"),
-                KeyboardButton(text="🎵 Поиск музыки"),
-            ],
-            [
-                KeyboardButton(text="🧹 Очистить диалог"),
-                KeyboardButton(text="📌 Команды"),
-            ],
-            [KeyboardButton(text="ℹ️ Статус")],
+def main_keyboard(user_id: int | None = None) -> ReplyKeyboardMarkup:
+    rows = [
+        [
+            KeyboardButton(text="➕ Новый диалог"),
+            KeyboardButton(text="📂 Мои диалоги"),
         ],
+        [
+            KeyboardButton(text="🧠 Модель"),
+            KeyboardButton(text="🎭 Ролевые нейронки"),
+        ],
+        [
+            KeyboardButton(text="🖼 Генерация изображений"),
+            KeyboardButton(text="🎬 Генерация видео"),
+        ],
+        [
+            KeyboardButton(text="🎙 Голосовые нейронки"),
+            KeyboardButton(text="🎵 Поиск музыки"),
+        ],
+        [
+            KeyboardButton(text="🔑 Ввести ключ доступа"),
+            KeyboardButton(text="🧹 Очистить диалог"),
+        ],
+        [
+            KeyboardButton(text="📌 Команды"),
+            KeyboardButton(text="ℹ️ Статус"),
+        ],
+    ]
+    if is_owner(user_id):
+        rows.append([KeyboardButton(text="🔐 Админ-панель")])
+
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def locked_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="🔑 Ввести ключ доступа")]],
         resize_keyboard=True,
+    )
+
+
+def admin_models_keyboard() -> InlineKeyboardMarkup:
+    rows = []
+    for access_key, item in all_access_models().items():
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=item["title"],
+                    callback_data=f"admin_grant:{access_key}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Создать ключ", callback_data="admin_create_key")],
+            [InlineKeyboardButton(text="📋 Активные ключи", callback_data="admin_list_keys")],
+        ]
     )
 
 
