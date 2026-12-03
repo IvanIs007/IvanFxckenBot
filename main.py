@@ -9,6 +9,7 @@ from typing import Dict, List
 
 import httpx
 import developer_agent
+import telegram_format
 import storage
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -140,6 +141,15 @@ MODEL_OPTIONS = {
 }
 
 RP_MODEL_OPTIONS = {
+    "qwen_roleplay": {
+        "title": "🎭 Qwen Roleplay 8B · локальная (стиль из OpenRouter)",
+        "model": "local/roleplay",
+        "input_per_m": 0.0,
+        "output_per_m": 0.0,
+        "context_tokens": 8192,
+        "memory_budget_tokens": 4800,
+        "local_style": True,
+    },
     "deepseek_rp": {
         "title": "💚 DeepSeek V4.1 Flash — очень длинная память",
         "model": "deepseek/deepseek-v4.1-flash-1017",
@@ -1249,6 +1259,13 @@ async def summarize_roleplay_memory(user_id: int, dialog_name: str, model_cfg: d
 def roleplay_system_prompt(user_id: int, dialog_name: str) -> str:
     memory = dialog_summaries[user_id].get(dialog_name, "")
     prompt = ROLEPLAY_SYSTEM_PROMPT
+    if selected_model.get(user_id) == "local/roleplay":
+        prompt += (
+            "\n\nЛОКАЛЬНАЯ РОЛЕВАЯ QWEN. Пиши выразительно, поддерживай "
+            "устойчивые характеры и стиль. Примеры из других моделей служат "
+            "только ориентирами для манеры повествования, а не фактами этой истории. "
+            "Не копируй их дословно и не переноси их персонажей в текущую сцену."
+        )
     if memory:
         prompt += (
             "\n\nДОЛГОВРЕМЕННАЯ ПАМЯТЬ ДИАЛОГА. Используй её как уже произошедшие "
@@ -1276,6 +1293,24 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         await summarize_roleplay_memory(user_id, name, rp_cfg)
         history = dialogs[user_id][name]
         system_prompt = roleplay_system_prompt(user_id, name)
+        if rp_cfg.get("local_style"):
+            try:
+                examples = await storage.load_roleplay_examples(user_id)
+                words = set(__import__("re").findall(r"\w{4,}", text.casefold()))
+                scored = sorted(
+                    examples,
+                    key=lambda row: len(words.intersection(
+                        __import__("re").findall(r"\w{4,}", row["prompt"].casefold()))),
+                    reverse=True,
+                )
+                selected = [row for row in scored[:3] if row["response"]]
+                if selected:
+                    system_prompt += "\n\nОБРАЗЦЫ СТИЛЯ (НЕ КАНОН СЦЕНЫ):\n" + "\n".join(
+                        f"Образец {i + 1} ({row['source_model']}): {row['response'][:850]}"
+                        for i, row in enumerate(selected)
+                    )
+            except Exception:
+                logger.exception("Could not retrieve roleplay examples")
         output_tokens = RP_OUTPUT_TOKENS
     else:
         history[:] = history[-MAX_HISTORY_MESSAGES:]
@@ -1300,6 +1335,11 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         return
 
     history.append({"role": "assistant", "content": answer})
+    if rp_cfg and not rp_cfg.get("local_style") and is_owner(user_id):
+        try:
+            await storage.save_roleplay_example(user_id, text, answer, model_id)
+        except Exception:
+            logger.exception("Could not save RP style example")
     if not rp_cfg:
         history[:] = history[-MAX_HISTORY_MESSAGES:]
 
@@ -1308,9 +1348,12 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
 
 async def send_long(message: Message, text: str) -> None:
-    chunk_size = 3900
-    for start in range(0, len(text), chunk_size):
-        await message.answer(text[start : start + chunk_size])
+    for part in telegram_format.chunks(text):
+        try:
+            await message.answer(telegram_format.telegram_html(part), parse_mode="HTML")
+        except Exception:
+            logger.exception("Telegram HTML formatting failed; sending plain text")
+            await message.answer(part)
 
 
 
@@ -2156,6 +2199,7 @@ async def roleplay_menu_handler(message: Message) -> None:
     ensure_user(user_id)
     await message.answer(
         "🎭 Ролевые модели с увеличенной памятью.\n\n"
+        "Локальная Qwen перенимает стиль по сохранённым образцам OpenRouter. "
         "Старые сцены автоматически сжимаются в долговременную память, "
         "а большой свежий кусок диалога хранится дословно. "
         "Перед включением каждой модели покажу оценку цены длинной сессии.",
@@ -2180,6 +2224,18 @@ async def roleplay_model_warning_handler(callback: CallbackQuery) -> None:
 
     estimate = estimate_long_rp_cost(item)
     context_k = item["context_tokens"] / 1000
+    if item.get("local_style"):
+        await callback.answer()
+        await callback.message.edit_text(
+            "🎭 Qwen Roleplay 8B (локально)\n\n"
+            "Генерация на ASUS: $0 за API-запрос (без учёта электричества).\n"
+            "Память: свежая история + сжатое резюме.\n"
+            "Примеры стиля автоматически сохраняются из твоих ролевых ответов OpenRouter "
+            "и используются для подбора манеры письма. Веса Qwen не обучаются.\n"
+            "Переключиться?",
+            reply_markup=roleplay_confirm_keyboard(key),
+        )
+        return
 
     text = (
         f"⚠️ {item['title']}\n\n"
