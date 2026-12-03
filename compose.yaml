@@ -12,6 +12,16 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_DB: isakov_ai
       POSTGRES_USER: isakov
+    volumes:
+      - ./main.py:/project-src/main.py:ro
+      - ./local_main.py:/project-src/local_main.py:ro
+      - ./storage.py:/project-src/storage.py:ro
+      - ./compose.yaml:/project-src/compose.yaml:ro
+      - ./Dockerfile.local:/project-src/Dockerfile.local:ro
+      - ./requirements.txt:/project-src/requirements.txt:ro
+      - ./init_db.sql:/project-src/init_db.sql:ro
+      - ./.env.example:/project-src/.env.example:ro
+      - ./README.md:/project-src/README.md:ro
     depends_on:
       postgres:
         condition: service_healthy
