@@ -49,17 +49,17 @@ def project_snapshot() -> str:
             chunks.append(f"### {name}: не удалось прочитать")
             continue
         clipped = content[:min(MAX_FILE_CHARS, remaining)]
-        chunks.append(f"### {name}\\n{clipped}\\n" +
+        chunks.append(f"### {name}\n{clipped}\n" +
                       ("[ФАЙЛ ОБРЕЗАН]" if len(clipped) < len(content) else ""))
         remaining -= len(clipped)
         if remaining <= 0:
             chunks.append("[ОБЩИЙ ЛИМИТ КОНТЕКСТА ДОСТИГНУТ]")
             break
-    return "\\n\\n".join(chunks)
+    return "\n\n".join(chunks)
 
 
 def developer_messages(question: str) -> list[dict]:
     return [
-        {"role": "user", "content": "Снимок исходников (только чтение):\\n" + project_snapshot()},
+        {"role": "user", "content": "Снимок исходников (только чтение):\n" + project_snapshot()},
         {"role": "user", "content": question[:5000]},
     ]
