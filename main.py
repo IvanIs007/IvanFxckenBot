@@ -1900,7 +1900,10 @@ async def developer_review_handler(callback: CallbackQuery) -> None:
         if not proposal or proposal["status"] != "draft":
             await callback.answer("Предложение уже рассмотрено или отсутствует", show_alert=True)
             return
-        await storage.set_dev_proposal_status(callback.from_user.id, proposal_id, status)
+        changed = await storage.set_dev_proposal_status(callback.from_user.id, proposal_id, status)
+        if not changed:
+            await callback.answer("Предложение уже рассмотрено", show_alert=True)
+            return
     except (ValueError, IndexError):
         await callback.answer("Некорректное действие", show_alert=True)
         return
@@ -1947,16 +1950,23 @@ async def developer_action_handler(callback: CallbackQuery) -> None:
         )
     elif action in prompts:
         if action == "improve":
-            evidence = developer_agent.read_source("storage.py", 1, 105)
+            evidence = developer_agent.related_evidence("developer_proposals")
             await developer_answer(
                 callback.message,
-                prompts[action] + " Анализируй только предоставленный фрагмент storage.py. "
-                "Укажи подтверждающие строки. Не утверждай, что исправление применено.",
+                prompts[action] + " Анализируй только предоставленные реальные фрагменты "
+                "из нескольких файлов. Укажи подтверждающие строки. "
+                "В начале ответа обязательно поставь одну метку: "
+                "[P1] критично, [P2] важно или [P3] необязательно. "
+                "Объясни приоритет, влияние, риски и тесты. "
+                "Не утверждай, что исправление применено.",
                 evidence=evidence,
                 save_owner_id=callback.from_user.id,
             )
         else:
-            await developer_answer(callback.message, prompts[action])
+            evidence = developer_agent.related_evidence("developer_proposals")
+            await developer_answer(callback.message, prompts[action] +
+                " Указывай только подтверждённые находки с именами файлов и строками.",
+                evidence=evidence)
     elif action in ("bash", "ask", "read", "search", "symbols"):
         pending_mode[callback.from_user.id] = "developer_" + action
         instructions = {
