@@ -233,6 +233,7 @@ pending_mode: Dict[int, str | None] = {}
 dialog_summaries: Dict[int, Dict[str, str]] = {}
 music_downloads: Dict[int, Dict[str, dict]] = {}
 video_drafts: Dict[int, dict] = {}
+rename_drafts: Dict[int, str] = {}
 
 # Access-control state. Owner always has full access.
 # Guest keys and redeemed grants currently live in RAM together with dialogs.
@@ -542,14 +543,11 @@ def dialogs_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = []
     for index, name in enumerate(dialogs[user_id].keys()):
         prefix = "✅ " if name == current else ""
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{prefix}{name}",
-                    callback_data=f"dialog:{index}",
-                )
-            ]
-        )
+        rows.append([
+            InlineKeyboardButton(text=f"{prefix}{name}", callback_data=f"dialog:{index}"),
+            InlineKeyboardButton(text="✏️", callback_data=f"dialog_rename:{index}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"dialog_delete:{index}"),
+        ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1535,6 +1533,109 @@ async def select_dialog_handler(callback: CallbackQuery) -> None:
         )
 
 
+def dialog_by_index(user_id: int, raw_index: str) -> str | None:
+    try:
+        index = int(raw_index)
+        names = list(dialogs[user_id])
+        return names[index] if 0 <= index < len(names) else None
+    except (ValueError, IndexError):
+        return None
+
+
+@router.callback_query(F.data.startswith("dialog_rename:"))
+async def rename_dialog_prompt(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    name = dialog_by_index(user_id, callback.data.split(":", 1)[1])
+    if name is None:
+        await callback.answer("Диалог не найден", show_alert=True)
+        return
+    rename_drafts[user_id] = name
+    pending_mode[user_id] = "dialog_rename"
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            f"✏️ Новое название для «{name}» (до 60 символов). "
+            "Отправь его сообщением или /cancel для отмены."
+        )
+
+
+@router.callback_query(F.data.startswith("dialog_delete:"))
+async def delete_dialog_prompt(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    name = dialog_by_index(user_id, callback.data.split(":", 1)[1])
+    if name is None:
+        await callback.answer("Диалог не найден", show_alert=True)
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text(
+            f"🗑 Удалить «{name}» со всей историей и краткой памятью? "
+            "Это действие нельзя отменить.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"dialog_delete_confirm:{callback.data.split(':', 1)[1]}"),
+                InlineKeyboardButton(text="Отмена", callback_data="dialog_delete_cancel"),
+            ]]),
+        )
+
+
+@router.callback_query(F.data == "dialog_delete_cancel")
+async def delete_dialog_cancel(callback: CallbackQuery) -> None:
+    if not is_allowed(callback.from_user.id):
+        return
+    ensure_user(callback.from_user.id)
+    await callback.answer("Отменено")
+    if callback.message:
+        await callback.message.edit_text(
+            "Выбери диалог:", reply_markup=dialogs_keyboard(callback.from_user.id)
+        )
+
+
+@router.callback_query(F.data.startswith("dialog_delete_confirm:"))
+async def delete_dialog_confirm(callback: CallbackQuery) -> None:
+    user_id = callback.from_user.id
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    name = dialog_by_index(user_id, callback.data.split(":", 1)[1])
+    if name is None:
+        await callback.answer("Диалог уже недоступен", show_alert=True)
+        return
+    del dialogs[user_id][name]
+    dialog_summaries[user_id].pop(name, None)
+    if rename_drafts.get(user_id) == name:
+        rename_drafts.pop(user_id, None)
+        pending_mode[user_id] = None
+    if not dialogs[user_id]:
+        dialogs[user_id]["Диалог 1"] = []
+        dialog_summaries[user_id]["Диалог 1"] = ""
+    if active_dialog[user_id] == name:
+        active_dialog[user_id] = next(iter(dialogs[user_id]))
+        pending_mode[user_id] = None
+    await callback.answer("Диалог удалён")
+    if callback.message:
+        await callback.message.edit_text(
+            f"«{name}» удалён. Активный: {active_dialog[user_id]}",
+            reply_markup=dialogs_keyboard(user_id),
+        )
+
+
+@router.message(Command("cancel"))
+async def cancel_dialog_rename(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if user_id is None or not is_allowed(user_id):
+        return
+    if pending_mode.get(user_id) == "dialog_rename":
+        pending_mode[user_id] = None
+        rename_drafts.pop(user_id, None)
+        await message.answer("Переименование отменено.")
+
+
 @router.message(Command("key"))
 @router.message(F.text == "🔑 Ввести ключ доступа")
 async def access_key_prompt_handler(message: Message) -> None:
@@ -2086,6 +2187,31 @@ async def chat_handler(message: Message) -> None:
     if is_allowed(user_id):
         ensure_user(user_id)
     if not text:
+        return
+
+    if pending_mode.get(user_id) == "dialog_rename":
+        old_name = rename_drafts.pop(user_id, None)
+        pending_mode[user_id] = None
+        new_name = text.strip()
+        if not old_name or old_name not in dialogs[user_id]:
+            await message.answer("Диалог уже недоступен.")
+        elif not new_name or len(new_name) > 60:
+            await message.answer("Название должно содержать от 1 до 60 символов.")
+        elif new_name in dialogs[user_id] and new_name != old_name:
+            await message.answer("Диалог с таким названием уже существует.")
+        else:
+            dialogs[user_id] = {
+                (new_name if key == old_name else key): history
+                for key, history in dialogs[user_id].items()
+            }
+            summary = dialog_summaries[user_id].pop(old_name, "")
+            dialog_summaries[user_id][new_name] = summary
+            if active_dialog[user_id] == old_name:
+                active_dialog[user_id] = new_name
+            await message.answer(
+                f"Диалог переименован: {new_name}",
+                reply_markup=dialogs_keyboard(user_id),
+            )
         return
 
     if pending_mode.get(user_id) == "access_key":
