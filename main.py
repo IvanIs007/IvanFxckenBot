@@ -8,6 +8,7 @@ from urllib.parse import quote
 from typing import Dict, List
 
 import httpx
+import developer_agent
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -441,6 +442,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="➕ Создать ключ", callback_data="admin_create_key")],
             [InlineKeyboardButton(text="📋 Активные ключи", callback_data="admin_list_keys")],
+            [InlineKeyboardButton(text="🛠 Разработка / улучшение", callback_data="dev_menu")],
         ]
     )
 
@@ -1747,9 +1749,92 @@ async def admin_panel_handler(message: Message) -> None:
     ensure_user(user_id)
     await message.answer(
         "🔐 Админ-панель\n\n"
-        "Здесь можно создать одноразовый ключ доступа к конкретной текстовой или ролевой модели.",
+        "Здесь можно управлять ключами моделей и открыть режим разработки на локальной Qwen.",
         reply_markup=admin_panel_keyboard(),
     )
+
+
+def developer_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📂 Изучить проект", callback_data="dev_action:review")],
+        [InlineKeyboardButton(text="🔍 Найти проблемы", callback_data="dev_action:audit")],
+        [InlineKeyboardButton(text="💡 Предложить улучшение", callback_data="dev_action:improve")],
+        [InlineKeyboardButton(text="🖥 Помощник Bash", callback_data="dev_action:bash")],
+        [InlineKeyboardButton(text="✍️ Задать свой вопрос", callback_data="dev_action:ask")],
+        [InlineKeyboardButton(text="↩️ Админ-панель", callback_data="dev_back")],
+    ])
+
+
+async def developer_answer(message: Message, question: str) -> None:
+    status = await message.answer("🛠 Qwen3:8b изучает локальные исходники (только чтение)…")
+    try:
+        answer = await ask_local_qwen(
+            developer_agent.developer_messages(question),
+            "local/strong",
+            developer_agent.DEVELOPER_SYSTEM,
+            1600,
+        )
+    except Exception as exc:
+        logger.exception("Developer assistant failed")
+        await status.edit_text(
+            "❌ Не удалось получить ответ от локальной Qwen. "
+            "Проверь Ollama и подключение /project-src. "
+            f"Тип ошибки: {type(exc).__name__}"
+        )
+        return
+    await status.edit_text("🛠 Анализ завершён. Ответ ниже.")
+    for start in range(0, len(answer), 3500):
+        await message.answer(answer[start:start + 3500])
+
+
+@router.callback_query(F.data == "dev_menu")
+async def developer_menu_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только для владельца", show_alert=True)
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "🛠 Разработка / улучшение\\n\\n"
+            "Qwen3:8b читает разрешённые исходники локального проекта. "
+            "Команды Bash только предлагает, файлы не изменяет и не выполняет команды.",
+            reply_markup=developer_keyboard(),
+        )
+
+
+@router.callback_query(F.data == "dev_back")
+async def developer_back_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только для владельца", show_alert=True)
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer("🔐 Админ-панель", reply_markup=admin_panel_keyboard())
+
+
+@router.callback_query(F.data.startswith("dev_action:"))
+async def developer_action_handler(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только для владельца", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    await callback.answer()
+    if not callback.message:
+        return
+    prompts = {
+        "review": "Изучи архитектуру проекта. Какие основные компоненты и связи? Что уже реализовано и чего не хватает?",
+        "audit": "Найди три наиболее важные проблемы в доступных исходниках. Укажи доказательства, риски и безопасные варианты исправления.",
+        "improve": "Предложи одно полезное, небольшое и безопасное улучшение проекта. Укажи файлы, план изменения, риски и тесты. Ничего не применяй.",
+    }
+    if action in prompts:
+        await developer_answer(callback.message, prompts[action])
+    elif action in ("bash", "ask"):
+        pending_mode[callback.from_user.id] = "developer_question"
+        await callback.message.answer(
+            "🖥 Опиши задачу по Bash или Docker." if action == "bash"
+            else "✍️ Задай вопрос о коде или предложи улучшение. "
+                 "Я прочитаю актуальные разрешённые файлы."
+        )
 
 
 @router.callback_query(F.data == "admin_create_key")
@@ -2336,6 +2421,13 @@ async def chat_handler(message: Message) -> None:
             "Она сразу выбрана как текущая. Другие модели требуют собственный ключ доступа.",
             reply_markup=main_keyboard(user_id),
         )
+        return
+
+    if pending_mode.get(user_id) == "developer_question":
+        pending_mode[user_id] = None
+        if not is_owner(user_id):
+            return
+        await developer_answer(message, text)
         return
 
     if pending_mode.get(user_id) == "image_prompt":
