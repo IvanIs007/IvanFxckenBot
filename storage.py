@@ -50,11 +50,13 @@ async def create_dev_proposal(owner_id: int, title: str, content: str, evidence:
     if pool is None:
         raise RuntimeError("PostgreSQL не подключён")
     async with pool.acquire() as con:
-        return await con.fetchval(
+        proposal_id = await con.fetchval(
             """INSERT INTO developer_proposals(owner_id, title, content, evidence)
                VALUES ($1, $2, $3, $4) RETURNING id""",
             owner_id, title[:180], content[:12000], evidence[:2500],
         )
+        log.info("Developer proposal created: id=%s owner=%s", proposal_id, owner_id)
+        return proposal_id
 
 
 async def list_dev_proposals(owner_id: int, limit: int = 8):
@@ -75,15 +77,19 @@ async def get_dev_proposal(owner_id: int, proposal_id: int):
 
 
 async def set_dev_proposal_status(owner_id: int, proposal_id: int, status: str) -> bool:
-    if status not in ("approved", "rejected", "draft"):
+    if status not in ("approved", "rejected"):
         raise ValueError("Invalid proposal status")
     async with pool.acquire() as con:
         result = await con.execute(
             """UPDATE developer_proposals SET status=$3, updated_at=NOW()
-               WHERE owner_id=$1 AND id=$2""",
+               WHERE owner_id=$1 AND id=$2 AND status='draft'""",
             owner_id, proposal_id, status,
         )
-        return result == "UPDATE 1"
+        changed = result == "UPDATE 1"
+        if changed:
+            log.info("Developer proposal reviewed: id=%s owner=%s status=%s",
+                     proposal_id, owner_id, status)
+        return changed
 
 
 async def load(main):
