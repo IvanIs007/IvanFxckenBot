@@ -20,6 +20,10 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    MenuButtonCommands,
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
@@ -558,24 +562,86 @@ def public_base_url() -> str:
     return ""
 
 
+# One canonical command list for BOTH Telegram command pickers and /help.
+# Only commands with registered aiogram handlers belong in this menu.
+BOT_COMMANDS = [
+    ("start", "🏠 Главное меню и запуск"),
+    ("model", "🧠 Выбрать нейросеть"),
+    ("dialogs", "💬 Переключить диалог"),
+    ("newdialog", "➕ Создать диалог"),
+    ("work", "📋 Показать рабочий список"),
+    ("undo", "↩️ Отменить правку списка"),
+    ("workstart", "🗂 Создать список из поиска"),
+    ("workhistory", "🕘 История правок списка"),
+    ("workreset", "🧹 Сбросить рабочий список"),
+    ("files", "📚 Загруженные документы"),
+    ("index", "🔎 Создать смысловой индекс"),
+    ("fragment", "📄 Вывести фрагмент по номеру"),
+    ("roleplay", "🎭 Ролевые нейросети"),
+    ("image", "🎨 Генерация изображений"),
+    ("video", "🎬 Генерация видео"),
+    ("music", "🎵 Найти музыку"),
+    ("voice", "🎙 О голосовых сообщениях"),
+    ("clear", "🧽 Очистить текущий диалог"),
+    ("status", "ℹ️ Состояние бота"),
+    ("key", "🔑 Ввести ключ доступа"),
+    ("help", "❔ Все команды и справка"),
+    ("admin", "🔐 Панель администратора"),
+    ("cancel", "❌ Отменить ввод имени диалога"),
+]
+
+
 async def install_bot_commands() -> None:
+    """Replace old BotFather/old-version commands in all private chat scopes.
+
+    Telegram resolves commands by chat scope and client language. Merely
+    updating the default scope can leave old lists on individual accounts.
+    """
     commands = [
-        BotCommand(command="start", description="запустить бота и открыть меню"),
-        BotCommand(command="newdialog", description="создать новый диалог"),
-        BotCommand(command="dialogs", description="список и выбор диалога"),
-        BotCommand(command="model", description="выбрать модель"),
-        BotCommand(command="roleplay", description="ролевые модели с длинной памятью"),
-        BotCommand(command="image", description="режим генерации изображений"),
-        BotCommand(command="video", description="генерация видео"),
-        BotCommand(command="music", description="умный поиск MP3"),
-        BotCommand(command="voice", description="как работают голосовые нейронки"),
-        BotCommand(command="clear", description="очистить текущий диалог"),
-        BotCommand(command="status", description="состояние бота и текущего диалога"),
-        BotCommand(command="key", description="ввести ключ доступа"),
-        BotCommand(command="admin", description="админ-панель владельца"),
-        BotCommand(command="help", description="список кнопок и команд"),
+        BotCommand(command=name, description=description)
+        for name, description in BOT_COMMANDS
     ]
-    await bot.set_my_commands(commands)
+    scopes = [BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()]
+    # storage.load() has already restored users when local_main calls this.
+    user_ids = sorted({int(uid) for uid in dialogs} | {ALLOWED_TELEGRAM_ID})
+    scopes.extend(BotCommandScopeChat(chat_id=uid) for uid in user_ids)
+
+    # Cover default and common UI-language variants seen on user accounts.
+    # A previous per-chat override can otherwise mask newly installed commands.
+    for scope in scopes:
+        for language in (None, "ru", "en"):
+            try:
+                await bot.set_my_commands(
+                    commands, scope=scope, language_code=language,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to synchronize Telegram commands scope=%s lang=%s",
+                    scope, language,
+                )
+
+    # Remove stale language-scoped chat overrides left by old deployments.
+    # They should fall back to the current chat-level command list.
+    for uid in user_ids:
+        scope = BotCommandScopeChat(chat_id=uid)
+        for language in ("be", "uk", "pl"):
+            try:
+                await bot.delete_my_commands(scope=scope, language_code=language)
+            except Exception:
+                logger.warning(
+                    "Cannot clear obsolete commands chat=%s lang=%s",
+                    uid, language,
+                )
+
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        for uid in user_ids:
+            await bot.set_chat_menu_button(
+                chat_id=uid, menu_button=MenuButtonCommands(),
+            )
+    except Exception:
+        logger.exception("Could not activate command menu button")
+
     await bot.set_my_description(
         "Исаков AI — личный Telegram-ассистент на локальном сервере ASUS. "
         "Работает в Docker: Qwen через Ollama, PostgreSQL для истории диалогов "
@@ -585,7 +651,10 @@ async def install_bot_commands() -> None:
     await bot.set_my_short_description(
         "Исаков AI · локальный сервер ASUS · Qwen/Ollama + OpenRouter"
     )
-
+    logger.info(
+        "Synchronized %d Telegram commands across %d scopes for %d users",
+        len(commands), len(scopes), len(user_ids),
+    )
 
 def choose_local_model(messages: List[dict], model: str) -> str:
     if model == "local/fast":
@@ -2032,20 +2101,8 @@ async def help_handler(message: Message) -> None:
     ensure_user(user_id)
     await message.answer(
         "📌 Команды и кнопки:\n\n"
-        "/start — главное меню\n"
-        "/newdialog — создать новый диалог\n"
-        "/dialogs — показать мои диалоги\n"
-        "/model — выбрать модель текста\n"
-        "/roleplay — ролевые модели с длинной памятью\n"
-        "/image — генерация изображений\n"
-        "/video — генерация видео\n"
-        "/music — умный поиск MP3\n"
-        "/voice — как работают голосовые нейронки\n"
-        "/clear — очистить текущий диалог\n"
-        "/status — состояние бота\n"
-        "/key — ввести ключ доступа\n"
-        "/admin — админ-панель владельца\n"
-        "/help — эта справка\n\n"
+        + "\\n".join(f"/{name} — {description}" for name, description in BOT_COMMANDS)
+        + "\\n\\n"
         "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\n"
         "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\n"
         "Сканированные PDF без текстового слоя пока требуют OCR.\n\n"
