@@ -2,10 +2,14 @@
 import html
 import re
 
+HEADER = re.compile(r"(?m)^#{1,6} +(.+?)\\s*$")
+
 TOKEN = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\*)\*[^*\n]+\*(?!\*)|(?<!_)_[^_\n]+_(?!_))")
 
 
 def telegram_html(text: str) -> str:
+    # Telegram HTML has no heading tag; bold is the closest supported format.
+    text = HEADER.sub(lambda m: "**" + m.group(1).strip() + "**", text)
     pieces = []
     pos = 0
     for match in TOKEN.finditer(text):
