@@ -13,6 +13,7 @@ import attachments
 import document_memory
 import response_edit
 import working_state
+import visual_memory
 import semantic_search
 import telegram_format
 import storage
@@ -577,6 +578,7 @@ BOT_COMMANDS = [
     ("files", "📚 Загруженные документы"),
     ("exitdoc", "🚪 Выйти из работы с документом"),
     ("usedoc", "📖 Вернуться к документам"),
+    ("clearimage", "🧹 Забыть последнее изображение"),
     ("index", "🔎 Создать смысловой индекс"),
     ("fragment", "📄 Вывести фрагмент по номеру"),
     ("roleplay", "🎭 Ролевые нейросети"),
@@ -1345,6 +1347,38 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     model_id = selected_model[user_id]
     rp_cfg = roleplay_config(model_id)
     doc_mode = (await storage.document_mode_enabled(user_id, name)) if not rp_cfg else False
+
+    # A clarification of an uploaded image is NOT a fresh document search.
+    # This route uses the original visual observations instead of a previous
+    # (possibly mistaken) assistant interpretation. User/dialog isolated.
+    image_row = await storage.load_visual_observation(user_id, name)
+    prior_history = history[:-1]
+    if visual_memory.is_image_followup(
+        text, prior_history, image_row is not None, allow_implicit=not doc_mode
+    ):
+        status = await message.answer("🔍 Уточняю ответ по изображению…")
+        try:
+            result = await reason_about_visual_observation(
+                image_row["observation"], text,
+                original_question=image_row["original_question"],
+                refinements=visual_memory.recent_refinements(prior_history),
+            )
+            history.append({"role": "assistant", "content": result})
+            history[:] = history[-MAX_HISTORY_MESSAGES:]
+            try:
+                await status.delete()
+            except Exception:
+                logger.warning("Cannot delete visual followup status")
+            await send_long(message, result)
+        except Exception as exc:
+            logger.exception("Visual followup reasoning failed")
+            if history and history[-1].get("role") == "user":
+                history.pop()
+            await status.edit_text(
+                "Не удалось уточнить ответ по изображению: "
+                + str(exc)[:180]
+            )
+        return
 
     # Structured working results take precedence over search and model edits.
     # All view changes are versioned in PostgreSQL, source items are immutable.
