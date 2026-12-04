@@ -1285,6 +1285,14 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                 history[:] = history[-MAX_HISTORY_MESSAGES:]
                 await send_long(message, transformed)
                 return
+            if intent in ("rubric_goal_only", "include_names"):
+                await message.answer(
+                    "Не нашёл в предыдущих ответах список занятий с "
+                    "названиями, рубриками и целями. Не буду придумывать "
+                    "названия или запрашивать другие документы. "
+                    "Сначала выведи список занятий с целями."
+                )
+                return
             # For less regular text, edit the actual previous answer in place
             # with a strictly isolated context instead of running a new RAG query.
             prior_response = next(
