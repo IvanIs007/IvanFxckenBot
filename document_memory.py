@@ -171,7 +171,7 @@ def exact_fragment_number(query: str):
 def is_search_followup(query: str) -> bool:
     text = query.casefold()
     return any(s in text for s in FOLLOWUP) or bool(re.search(
-        r"(?i)^(?:а\\s+)?(?:теперь|далее)\\s+(?:объясни|расскажи|поясни)", text
+        r"(?i)^(?:а\s+)?(?:теперь|далее)\s+(?:объясни|расскажи|поясни)", text
     ))
 
 
