@@ -22,6 +22,9 @@ def _norm(value: str) -> str:
 def _extract_goal(body: str, start: int, end: int) -> str:
     """Get first goal after this quoted title, stopping at next activity marker."""
     fragment = body[start:min(end, start + MAX_GOAL + 200)]
+    # Only examine text belonging to this item; a following unquoted bullet
+    # may introduce a different activity with its own goal.
+    fragment = re.split(r"\n\s*[*•]\s*", fragment, maxsplit=1)[0]
     match = re.search(r"(?i)\b(?:цель|мэта)\s*:\s*", fragment)
     if not match:
         return ""
