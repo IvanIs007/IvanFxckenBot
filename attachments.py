@@ -86,3 +86,28 @@ async def describe_image(data: bytes, question: str, ollama_url: str,
     if not content:
         raise RuntimeError("Визуальная модель вернула пустой ответ.")
     return content
+
+
+def extract_unregulated_sections(data: bytes):
+    """Keep 5-column 'Нерегламентированная деятельность' tables intact per week."""
+    doc = Document(io.BytesIO(data))
+    result = []
+    week = ""
+    for table in doc.tables:
+        rows = table.rows
+        for i, row in enumerate(rows):
+            cells = list(dict((id(c._tc), c.text.strip()) for c in row.cells).values())
+            if len(cells) == 1 and (cells[0].startswith("НОЯБРЬ.") or cells[0].startswith("ДЕКАБРЬ.")):
+                week = " ".join(cells[0].split())
+            if len(cells) == 1 and cells[0].casefold() == "нерегламентированная деятельность" and i + 2 < len(rows):
+                headings = list(dict((id(c._tc), c.text.strip()) for c in rows[i + 1].cells).values())
+                values = list(dict((id(c._tc), c.text.strip()) for c in rows[i + 2].cells).values())
+                if len(headings) == len(values) == 5:
+                    result.append({
+                        "heading": week,
+                        "content": "\n\n".join(
+                            f"{' '.join(header.split())}:\n{content}"
+                            for header, content in zip(headings, values)
+                        ),
+                    })
+    return result
