@@ -1299,6 +1299,52 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         system_prompt = SYSTEM_PROMPT
         output_tokens = MAX_OUTPUT_TOKENS
 
+    # Exact extraction requests should read stored table sections, not top-K text
+    # search hits that happen to mention the same phrase.
+    if not rp_cfg and "нерегламентированн" in text.casefold():
+        try:
+            sections = await storage.load_document_sections(user_id, name)
+            if sections:
+                q = text.casefold()
+                week_words = {
+                    "перв": "первая", "втор": "вторая", "трет": "третья",
+                    "четвер": "четвертая", "пят": "пятая",
+                }
+                picked = []
+                for item in sections:
+                    heading = item["heading"].casefold()
+                    if "ноябр" in q and "ноябр" not in heading:
+                        continue
+                    if "декабр" in q and "декабр" not in heading:
+                        continue
+                    matched = True
+                    for stem, form in week_words.items():
+                        if stem in q and form not in heading and not (stem == "четвер" and "четвёртая" in heading):
+                            matched = False
+                    if matched:
+                        picked.append(item)
+                if picked:
+                    response = (
+                        "📚 Нерегламентированная деятельность из документа "
+                        + sections[0]["filename"] + ":\n\n"
+                        + "\n\n".join(
+                            item["heading"] + "\n"
+                            + item["content"] for item in picked
+                        )
+                    )
+                    # Large verbatim excerpts can fill chat history. Store a short
+                    # reference, but send full original table data to the user.
+                    history.append({
+                        "role": "assistant",
+                        "content": f"Извлечены разделы «Нерегламентированная деятельность» из {sections[0]['filename']}: "
+                        + "; ".join(item["heading"] for item in picked),
+                    })
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, response)
+                    return
+        except Exception:
+            logger.exception("Structured document section extraction failed")
+
     document_context = ""
     if not rp_cfg:
         try:
@@ -2616,8 +2662,13 @@ async def document_read_handler(message: Message) -> None:
         else:
             extracted = attachments.extract_document(filename, data)
             parts = document_memory.split_text(extracted)
+            sections = (
+                attachments.extract_unregulated_sections(data)
+                if suffix == ".docx" else []
+            )
             doc_id = await storage.save_document(
                 user_id, active_dialog[user_id], filename, extracted, parts,
+                sections=sections,
             )
             await status.edit_text(
                 f"📚 Документ сохранён в памяти диалога: {filename}\n"
