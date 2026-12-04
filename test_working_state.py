@@ -65,6 +65,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("Название: Светофор", ws.render(restored))
         self.assertNotIn("Неделя:", ws.render(restored))
 
+    def test_quote_names_styling_and_reversible_view(self):
+        styled = ws.apply(
+            self.base, "В этом списке названия занятий сделай в ковычках"
+        )
+        self.assertIsNotNone(styled)
+        self.assertEqual(styled["items"], self.base["items"])
+        self.assertTrue(styled["quote_names"])
+        self.assertIn("Название: «Светофор»", ws.render(styled))
+        self.assertNotIn("Название: ««Светофор»»", ws.render(styled))
+        self.assertNotIn("Название: «Светофор»", ws.render(self.base))
+        removed = ws.apply(styled, "Убери кавычки вокруг названий")
+        self.assertFalse(removed["quote_names"])
+        self.assertEqual(removed["items"], self.base["items"])
+
+    def test_quote_names_does_not_hide_rubrics_goals(self):
+        styled = ws.apply(self.base, "Сделай названия занятий в кавычках")
+        self.assertEqual(styled["visible_fields"], ["name", "rubric", "goal"])
+        self.assertIn("Рубрика: Игровая деятельность", ws.render(styled))
+        self.assertIn("Цель: действовать по сигналу", ws.render(styled))
+
     def test_source_field_not_erased_by_view_change(self):
         stripped = ws.apply(self.base, "оставь только цель")
         self.assertTrue(all("source" in item and item["source"]["document_id"] == 5
