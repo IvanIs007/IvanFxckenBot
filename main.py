@@ -1274,47 +1274,60 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     model_id = selected_model[user_id]
     rp_cfg = roleplay_config(model_id)
 
-    # Structured working results have priority over model inference and old text
-    # editing. Presentation changes are reversible; source fields stay intact.
+    # Structured working results take precedence over search and model edits.
+    # All view changes are versioned in PostgreSQL, source items are immutable.
     if not rp_cfg:
         try:
             workspace_row = await storage.load_workspace(user_id, name)
-            if workspace_row:
-                workspace = workspace_row["payload"]
-                edit = working_state.instruction(text)
-                if edit:
-                    updated = working_state.apply(workspace, text)
-                    if updated is None:
-                        await message.answer("Нельзя скрыть абсолютно все поля рабочего списка.")
-                        return
-                    saved = await storage.edit_workspace(
-                        user_id, name, text, updated, workspace_row["version"],
+            operation = working_state.instruction(text)
+            if operation is not None:
+                if workspace_row is None:
+                    await message.answer(
+                        "Активного рабочего списка нет. Найди занятия в методичке "
+                        "или создай список командой /workstart."
                     )
-                    if not saved:
-                        await message.answer(
-                            "Список уже изменён другим запросом. Повтори команду."
-                        )
-                        return
-                    answer = working_state.render(updated)
-                    history.append({"role": "assistant", "content": answer})
-                    history[:] = history[-MAX_HISTORY_MESSAGES:]
-                    await send_long(message, answer)
                     return
+                updated = working_state.apply(workspace_row["payload"], text)
+                if updated is None:
+                    await message.answer(
+                        "Нельзя скрыть абсолютно все поля. "
+                        "Команда /work покажет доступный рабочий список."
+                    )
+                    return
+                saved = await storage.edit_workspace(
+                    user_id, name, text, updated, workspace_row["version"],
+                )
+                if not saved:
+                    await message.answer(
+                        "Список изменился параллельно с запросом. "
+                        "Повтори команду или открой /work."
+                    )
+                    return
+                answer = working_state.render(updated)
+                history.append({"role": "assistant", "content": answer})
+                history[:] = history[-MAX_HISTORY_MESSAGES:]
+                await send_long(message, answer)
+                return
+            if workspace_row and (
+                working_state.is_goal_question(text)
+                or working_state.is_rubric_question(text)
+            ):
+                old_payload = workspace_row["payload"]
                 if working_state.is_goal_question(text):
-                    answer = working_state.render(
-                        working_state.view_for_question(workspace, text)
-                    )
-                    history.append({"role": "assistant", "content": answer})
-                    history[:] = history[-MAX_HISTORY_MESSAGES:]
-                    await send_long(message, answer)
+                    updated = working_state.view_for_question(old_payload, text)
+                else:
+                    updated = dict(old_payload, visible_fields=["name", "rubric"])
+                saved = await storage.edit_workspace(
+                    user_id, name, text, updated, workspace_row["version"],
+                )
+                if not saved:
+                    await message.answer("Рабочий список изменился. Повтори команду.")
                     return
-                if working_state.is_rubric_question(text):
-                    rubric_view = dict(workspace, visible_fields=["name", "rubric"])
-                    answer = working_state.render(rubric_view)
-                    history.append({"role": "assistant", "content": answer})
-                    history[:] = history[-MAX_HISTORY_MESSAGES:]
-                    await send_long(message, answer)
-                    return
+                answer = working_state.render(updated)
+                history.append({"role": "assistant", "content": answer})
+                history[:] = history[-MAX_HISTORY_MESSAGES:]
+                await send_long(message, answer)
+                return
         except Exception:
             logger.exception("Structured workspace action failed")
             await message.answer(
