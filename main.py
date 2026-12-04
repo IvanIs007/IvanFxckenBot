@@ -2782,7 +2782,8 @@ async def clear_dialog_handler(message: Message) -> None:
     dialogs[user_id][name] = []
     dialog_summaries[user_id][name] = ""
     pending_mode[user_id] = None
-    await message.answer(f"{name} очищен.")
+    await storage.clear_workspace(user_id, name)
+    await message.answer(f"{name} очищен. Рабочий список этого диалога также сброшен.")
 
 
 @router.message(Command("music"))
@@ -3120,6 +3121,60 @@ async def fragment_command(message: Message) -> None:
         message,
         f"📄 {row['filename']} · документ #{row['document_id']}, "
         f"фрагмент {number}:\n\n{row['content']}",
+    )
+
+
+@router.message(Command("workstart"))
+async def workstart_command(message: Message) -> None:
+    """Recover a worklist from an earlier grounded search in this dialog."""
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    dialog_key = active_dialog[uid]
+    state = await storage.load_search_state(uid, dialog_key)
+    if not state:
+        await message.answer(
+            "Сначала найди занятия по теме в сохранённой методичке. "
+            "Потом отправь /workstart."
+        )
+        return
+    sections = await storage.load_document_sections(
+        uid, dialog_key, document_id=state["document_id"],
+    )
+    if not sections:
+        await message.answer(
+            "Для этого документа нет структурированных рубрик. "
+            "Рабочий список с проверенными категориями создать нельзя."
+        )
+        return
+    topic = state["last_query"]
+    current_history = dialogs[uid][dialog_key]
+    selected = None
+    # Prefer the nearest previously generated list that actually matches
+    # titles in the saved source table; don't use arbitrary quoted text.
+    for item in reversed(current_history):
+        if item.get("role") != "assistant":
+            continue
+        selected = working_state.make_workspace(
+            state["document_id"], sections[0]["filename"], topic,
+            str(item.get("content", "")), sections,
+        )
+        if selected is not None:
+            break
+    if selected is None:
+        await message.answer(
+            "Не нашёл в недавних ответах подтверждённых названий занятий. "
+            "Повтори поиск по документу, затем отправь /work."
+        )
+        return
+    await storage.replace_workspace(
+        uid, dialog_key, state["document_id"], selected,
+    )
+    await send_long(
+        message,
+        "✅ Создан рабочий список из подтверждённых записей документа.\n\n"
+        + working_state.render(selected),
     )
 
 
