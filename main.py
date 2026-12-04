@@ -1484,7 +1484,9 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         # Local document Q&A is bounded: avoid multi-minute generations and
         # never silently upload document excerpts to a fallback cloud model.
         if document_context:
-            request_history = request_history[-7:]
+            # Exclude old responses based on other files. The retrieved excerpts
+            # and preserved search topic contain the grounding required here.
+            request_history = request_history[-1:]
         answer = await asyncio.wait_for(
             ask_ai(
                 request_history,
