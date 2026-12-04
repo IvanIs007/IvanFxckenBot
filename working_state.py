@@ -39,9 +39,7 @@ def make_workspace(document_id: int, filename: str, topic: str, answer: str,
     Does not assume a model-generated fragment number is a real source pointer.
     Items with the same title in two different rubric columns remain distinct.
     """
-    mentioned = {_norm(title) for title, _ in dm._quoted_titles(answer)}
-    # _quoted_titles returns tuples (title, normalized_title); do not infer
-    # activities from headings if the reply did not actually mention them.
+    # Only use names that appeared in the previous answer.
     mentioned = {key for _, key in dm._quoted_titles(answer)}
     if not mentioned:
         return None
@@ -52,7 +50,7 @@ def make_workspace(document_id: int, filename: str, topic: str, answer: str,
     used = set()
     for section in target_sections:
         heading = str(section["heading"])
-        section_no = int(section["section_no"]) if "section_no" in section else None
+        section_no = dict(section).get("section_no")
         for column in str(section["content"]).split("\n\n"):
             rubric, sep, body = column.partition("\n")
             if not sep or not rubric.strip():
@@ -105,6 +103,14 @@ def instruction(query: str) -> tuple[str, list[str] | None] | None:
         "остав", "убер", "удал", "покаж", "вывед", "добав", "верни",
         "скрой", "только", "показыв", "без ", "сделай",
     ))
+    edit_context = any(x in t for x in (
+        "тексте", "тексту", "текст", "списке", "список",
+        "предыдущ", "ответ", "только", "поля", "назван",
+        "остав", "удал", "убер", "скрой", "верни", "добавь к",
+        "дополни",
+    ))
+    if not edit_context:
+        return None
     fields = {
         "name": any(x in t for x in ("назван", "наименован")),
         "rubric": any(x in t for x in ("рубри", "деятельност", "категори")),
@@ -151,6 +157,15 @@ def is_goal_question(text: str) -> bool:
                               "какие умения", "что развивают", "чему учат"))
 
 
+def is_rubric_question(text: str) -> bool:
+    t = text.casefold()
+    return (
+        ("деятельност" in t or "рубри" in t or "категори" in t)
+        and any(s in t for s in ("к какой", "к каким", "относят", "какие", "по рубрикам"))
+        and any(s in t for s in ("эти", "они", "занят", "их"))
+    )
+
+
 def view_for_question(workspace: dict, question: str) -> dict:
     result = copy.deepcopy(workspace)
     result["visible_fields"] = ["name", "goal"]
@@ -163,7 +178,7 @@ def render(workspace: dict) -> str:
     lines = [
         f"📚 Рабочий список: {workspace.get('topic', 'занятия')}",
         f"Документ: {workspace.get('filename', 'не указан')}",
-        f"Занятий: {len(items)}. Поля: {', '.join(view)}.",
+        f"Подтверждённых занятий: {len(items)}. Поля: {', '.join(view)}.",
         "",
     ]
     names = {"name": "Название", "rubric": "Рубрика",
