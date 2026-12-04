@@ -3059,31 +3059,57 @@ async def download_attachment(file_id: str, size: int | None) -> bytes:
     return data
 
 
+async def respond_to_image(message: Message, user_id: int,
+                           data: bytes, caption: str = "") -> None:
+    """Vision replies bypass document RAG, workspace edits and text model routing."""
+    question = caption.strip() or (
+        "Опиши, что изображено на этой фотографии. Если это скриншот, "
+        "прочитай видимый текст и объясни, что показано. "
+        "Не придумывай детали, которых не видно."
+    )
+    status = await message.answer("🔍 Анализирую изображение локально…")
+    try:
+        answer = await attachments.describe_image(
+            data, question, OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
+        )
+        key = active_dialog[user_id]
+        history = dialogs[user_id][key]
+        history.extend([
+            {"role": "user", "content": f"[Изображение] {question}"},
+            {"role": "assistant", "content": answer},
+        ])
+        history[:] = history[-MAX_HISTORY_MESSAGES:]
+        try:
+            await status.delete()
+        except Exception:
+            logger.warning("Cannot remove photo status; sending result anyway")
+        await send_long(message, answer)
+    except Exception as exc:
+        logger.exception("Photo vision inference failed")
+        try:
+            await status.edit_text(
+                f"⚠️ Не удалось распознать изображение: {str(exc)[:280]}\n"
+                "Проверь установленную vision-модель в Ollama. "
+                "Документная память к этому запросу не применялась."
+            )
+        except Exception:
+            logger.exception("Could not report photo analysis failure")
+
+
 @router.message(F.photo)
 async def photo_read_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
     if not is_allowed(user_id):
         return
     ensure_user(user_id)
-    status = await message.answer("🔍 Анализирую изображение локально…")
     try:
         photo = message.photo[-1]
         data = await download_attachment(photo.file_id, photo.file_size)
-        caption = (message.caption or "").strip()
-        description = await attachments.describe_image(
-            data, caption or "Подробно опиши фотографию, распознай текст и важные детали.",
-            OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
-        )
-        await status.delete()
-        await process_prompt(
-            message, user_id,
-            f"[Пользователь прислал изображение. Результат локального анализа "
-            f"{VISION_MODEL}:\n{description}]\n"
-            f"Запрос пользователя: {caption or 'Расскажи, что изображено.'}",
-        )
     except Exception as exc:
-        logger.exception("Photo analysis failed")
-        await status.edit_text(f"Не удалось прочитать фотографию: {exc}")
+        logger.exception("Cannot download Telegram photo")
+        await message.answer(f"Не удалось скачать фотографию: {str(exc)[:200]}")
+        return
+    await respond_to_image(message, user_id, data, message.caption or "")
 
 
 # Indexing runs separately from polling so large documents do not block
@@ -3390,11 +3416,12 @@ async def document_read_handler(message: Message) -> None:
         data = await download_attachment(doc.file_id, doc.file_size)
         caption = (message.caption or "").strip()
         if suffix in image_suffixes:
-            extracted = await attachments.describe_image(
-                data, caption or "Опиши изображение и распознай текст.",
-                OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
-            )
-            source = f"Локальный анализ изображения {VISION_MODEL}"
+            try:
+                await status.delete()
+            except Exception:
+                logger.warning("Cannot remove attachment status before vision")
+            await respond_to_image(message, user_id, data, caption)
+            return
         else:
             extracted = attachments.extract_document(filename, data)
             parts = document_memory.split_text(extracted)
