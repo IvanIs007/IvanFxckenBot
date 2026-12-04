@@ -45,6 +45,33 @@ class DocumentGroundingTests(unittest.TestCase):
         self.assertFalse(any("Помоем игрушки" in row["excerpt"] for row in goals))
         self.assertFalse(any("смену сезонов" in row["excerpt"] for row in goals))
 
+    def test_add_categories_preserves_original_answer(self):
+        original = "1. «Транспорт будущего»\\nЦель: развивать речь.\\n2. «Светофор»."
+        result = dm.classify_activity_titles(
+            self.rows, self.sections, topic=self.query, answer_text=original,
+        )
+        enriched = dm.append_activity_categories(original, result, "part2.docx")
+        self.assertTrue(enriched.startswith(original))
+        self.assertIn("«Светофор»: Игровая деятельность", enriched)
+        self.assertIn("«Транспорт будущего»: Общение", enriched)
+        self.assertNotIn("Помоем игрушки", enriched)
+
+    def test_double_quoted_activity_titles(self):
+        original = 'Цели: ("Транспорт будущего"), ("Светофор")'
+        result = dm.classify_activity_titles(
+            self.rows, self.sections, topic=self.query, answer_text=original,
+        )
+        self.assertEqual(len(result), 2)
+
+    def test_skills_have_no_fabricated_fragment_ids(self):
+        self.assertTrue(dm.wants_activity_skills("Какие навыки они развивают?"))
+        goals = dm.activity_goal_excerpts(self.sections, self.query, self.answer)
+        rendered = "\\n".join(
+            f"{goal['title']}: {goal['excerpt']}" for goal in goals
+        )
+        self.assertNotIn("Фрагмент 1", rendered)
+        self.assertIn("закрепить правила", rendered)
+
     def test_followup_detection(self):
         self.assertTrue(dm.is_search_followup("Какие навыки они развивают?"))
         self.assertTrue(dm.is_search_followup("А теперь объясни подробнее"))
