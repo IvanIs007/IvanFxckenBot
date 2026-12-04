@@ -2191,6 +2191,7 @@ async def new_dialog_handler(message: Message) -> None:
     pending_mode[user_id] = None
     # Explicitly disable document workflows in a new conversation.
     await storage.clear_document_session_context(user_id, name)
+    await storage.clear_visual_observation(user_id, name)
     await message.answer(
         f"Создан и выбран: {name}. Чистый чат без памяти других диалогов. "
         "Фото можно отправлять без подписи."
@@ -2311,6 +2312,7 @@ async def delete_dialog_confirm(callback: CallbackQuery) -> None:
         await callback.answer("Диалог уже недоступен", show_alert=True)
         return
     del dialogs[user_id][name]
+    await storage.clear_visual_observation(user_id, name)
     dialog_summaries[user_id].pop(name, None)
     if rename_drafts.get(user_id) == name:
         rename_drafts.pop(user_id, None)
@@ -2882,7 +2884,8 @@ async def clear_dialog_handler(message: Message) -> None:
     dialog_summaries[user_id][name] = ""
     pending_mode[user_id] = None
     await storage.clear_workspace(user_id, name)
-    await message.answer(f"{name} очищен. Рабочий список этого диалога также сброшен.")
+    await storage.clear_visual_observation(user_id, name)
+    await message.answer(f"{name} очищен. Рабочий список и контекст изображений сброшены.")
 
 
 @router.message(Command("music"))
@@ -3466,6 +3469,26 @@ async def enable_document_mode_command(message: Message) -> None:
     )
 
 
+@router.message(Command("clearimage"))
+async def forget_last_image_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    key = active_dialog[uid]
+    await storage.clear_visual_observation(uid, key)
+    # Remove visual content from model context too, including prior descriptions.
+    old_history = dialogs[uid][key]
+    dialogs[uid][key] = [
+        item for item in old_history
+        if not str(item.get("content", "")).startswith("[Изображение]")
+    ]
+    await message.answer(
+        "🧹 Наблюдения последнего изображения удалены из визуальной памяти "
+        "этого диалога. Другие документы не затронуты."
+    )
+
+
 @router.message(Command("files"))
 async def files_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
@@ -3608,6 +3631,7 @@ async def chat_handler(message: Message) -> None:
             }
             summary = dialog_summaries[user_id].pop(old_name, "")
             dialog_summaries[user_id][new_name] = summary
+            await storage.rename_visual_observation(user_id, old_name, new_name)
             if active_dialog[user_id] == old_name:
                 active_dialog[user_id] = new_name
             await message.answer(
