@@ -1558,9 +1558,9 @@ async def help_handler(message: Message) -> None:
         "/key — ввести ключ доступа\n"
         "/admin — админ-панель владельца\n"
         "/help — эта справка\n\n"
-        "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\\n"
-        "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\\n"
-        "Сканированные PDF без текстового слоя пока требуют OCR.\\n\\n"
+        "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\n"
+        "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\n"
+        "Сканированные PDF без текстового слоя пока требуют OCR.\n\n"
         "Кнопки под сообщением дублируют основные действия."
     )
 
@@ -2524,7 +2524,7 @@ async def photo_read_handler(message: Message) -> None:
         await process_prompt(
             message, user_id,
             f"[Пользователь прислал изображение. Результат локального анализа "
-            f"{VISION_MODEL}:\\n{description}]\\n"
+            f"{VISION_MODEL}:\n{description}]\n"
             f"Запрос пользователя: {caption or 'Расскажи, что изображено.'}",
         )
     except Exception as exc:
@@ -2562,8 +2562,8 @@ async def document_read_handler(message: Message) -> None:
         await status.delete()
         await process_prompt(
             message, user_id,
-            f"[Файл: {filename}. {source}:\\n{extracted}]\\n"
-            f"Запрос пользователя: {caption or 'Кратко опиши содержание файла.'}\\n"
+            f"[Файл: {filename}. {source}:\n{extracted}]\n"
+            f"Запрос пользователя: {caption or 'Кратко опиши содержание файла.'}\n"
             "Используй только доступное содержимое файла. "
             "Если текст обрезан или часть документа не прочитана, укажи это.",
         )
