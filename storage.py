@@ -111,6 +111,28 @@ async def connect():
             )
         """)
         await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_workspaces (
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
+                version INTEGER NOT NULL DEFAULT 1,
+                payload JSONB NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(owner_id, dialog_key)
+            )
+        """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_workspace_versions (
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                payload JSONB NOT NULL,
+                operation TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(owner_id, dialog_key, version)
+            )
+        """)
+        await con.execute("""
             CREATE TABLE IF NOT EXISTS document_sections (
                 document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
                 section_no INTEGER NOT NULL,
@@ -172,6 +194,148 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs, document_id,
         )
+
+
+async def load_workspace(owner_id: int, dialog_key: str):
+    """Only return a workspace if its source document still belongs to this user."""
+    if pool is None:
+        return None
+    async with pool.acquire() as con:
+        row = await con.fetchrow(
+            """SELECT w.version, w.payload, w.document_id
+               FROM document_workspaces w JOIN user_documents d
+                 ON d.id=w.document_id
+               WHERE w.owner_id=$1 AND w.dialog_key=$2
+                 AND d.owner_id=$1 AND d.dialog_key=$2""",
+            owner_id, dialog_key,
+        )
+        if not row:
+            return None
+        return {"version": row["version"], "document_id": row["document_id"],
+                "payload": json.loads(row["payload"]) if isinstance(row["payload"], str)
+                else row["payload"]}
+
+
+async def replace_workspace(owner_id: int, dialog_key: str,
+                            document_id: int, payload: dict):
+    """New grounding resets the active view and undo log within this dialog."""
+    if pool is None:
+        raise RuntimeError("PostgreSQL не подключён")
+    async with pool.acquire() as con:
+        async with con.transaction():
+            allowed = await con.fetchval(
+                """SELECT EXISTS(SELECT 1 FROM user_documents WHERE id=$1
+                   AND owner_id=$2 AND dialog_key=$3)""",
+                document_id, owner_id, dialog_key,
+            )
+            if not allowed:
+                raise ValueError("Исходный документ не принадлежит этому диалогу")
+            await con.execute(
+                """INSERT INTO document_workspaces(
+                     owner_id, dialog_key, document_id, version, payload
+                   ) VALUES($1,$2,$3,1,$4::jsonb)
+                   ON CONFLICT(owner_id,dialog_key) DO UPDATE SET
+                   document_id=EXCLUDED.document_id,
+                   version=1, payload=EXCLUDED.payload, updated_at=NOW()""",
+                owner_id, dialog_key, document_id, json.dumps(payload, ensure_ascii=False),
+            )
+            await con.execute(
+                """DELETE FROM document_workspace_versions
+                   WHERE owner_id=$1 AND dialog_key=$2""",
+                owner_id, dialog_key,
+            )
+
+
+async def edit_workspace(owner_id: int, dialog_key: str, operation: str,
+                         updated_payload: dict, expected_version: int) -> bool:
+    """Compare-and-set with undo snapshot to prevent concurrent lost updates."""
+    if pool is None:
+        return False
+    async with pool.acquire() as con:
+        async with con.transaction():
+            previous = await con.fetchrow(
+                """SELECT version, payload FROM document_workspaces
+                   WHERE owner_id=$1 AND dialog_key=$2 FOR UPDATE""",
+                owner_id, dialog_key,
+            )
+            if not previous or previous["version"] != expected_version:
+                return False
+            await con.execute(
+                """INSERT INTO document_workspace_versions(
+                    owner_id, dialog_key, version, payload, operation)
+                   VALUES($1,$2,$3,$4::jsonb,$5)
+                   ON CONFLICT(owner_id, dialog_key, version) DO UPDATE SET
+                    payload=EXCLUDED.payload, operation=EXCLUDED.operation""",
+                owner_id, dialog_key, previous["version"],
+                json.dumps(previous["payload"], ensure_ascii=False), operation[:160],
+            )
+            await con.execute(
+                """UPDATE document_workspaces SET
+                     payload=$3::jsonb, version=version+1, updated_at=NOW()
+                   WHERE owner_id=$1 AND dialog_key=$2""",
+                owner_id, dialog_key, json.dumps(updated_payload, ensure_ascii=False),
+            )
+            await con.execute(
+                """DELETE FROM document_workspace_versions WHERE owner_id=$1
+                   AND dialog_key=$2 AND version NOT IN (
+                     SELECT version FROM document_workspace_versions
+                     WHERE owner_id=$1 AND dialog_key=$2
+                     ORDER BY version DESC LIMIT 20
+                   )""", owner_id, dialog_key,
+            )
+    return True
+
+
+async def undo_workspace(owner_id: int, dialog_key: str):
+    """Restore last snapshot and consume it; original items remain unchanged."""
+    if pool is None:
+        return None
+    async with pool.acquire() as con:
+        async with con.transaction():
+            current = await con.fetchrow(
+                """SELECT version FROM document_workspaces
+                   WHERE owner_id=$1 AND dialog_key=$2 FOR UPDATE""",
+                owner_id, dialog_key,
+            )
+            if not current:
+                return None
+            previous = await con.fetchrow(
+                """SELECT version, payload FROM document_workspace_versions
+                   WHERE owner_id=$1 AND dialog_key=$2
+                   ORDER BY version DESC LIMIT 1 FOR UPDATE""",
+                owner_id, dialog_key,
+            )
+            if not previous:
+                return None
+            await con.execute(
+                """UPDATE document_workspaces SET
+                   payload=$3::jsonb, version=$4, updated_at=NOW()
+                   WHERE owner_id=$1 AND dialog_key=$2""",
+                owner_id, dialog_key,
+                json.dumps(previous["payload"], ensure_ascii=False),
+                previous["version"],
+            )
+            await con.execute(
+                """DELETE FROM document_workspace_versions
+                   WHERE owner_id=$1 AND dialog_key=$2 AND version=$3""",
+                owner_id, dialog_key, previous["version"],
+            )
+            return json.loads(previous["payload"]) if isinstance(previous["payload"], str) else previous["payload"]
+
+
+async def clear_workspace(owner_id: int, dialog_key: str):
+    if pool is None:
+        return
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute(
+                "DELETE FROM document_workspaces WHERE owner_id=$1 AND dialog_key=$2",
+                owner_id, dialog_key,
+            )
+            await con.execute(
+                "DELETE FROM document_workspace_versions WHERE owner_id=$1 AND dialog_key=$2",
+                owner_id, dialog_key,
+            )
 
 
 async def get_document_chunk(owner_id: int, dialog_key: str, chunk_no: int,
