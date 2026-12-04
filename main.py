@@ -1356,6 +1356,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     if visual_memory.is_image_followup(
         text, prior_history, image_row is not None, allow_implicit=not doc_mode
     ):
+        history[-1]["content"] = "[Уточнение изображения] " + text
         status = await message.answer("🔍 Уточняю ответ по изображению…")
         try:
             result = await reason_about_visual_observation(
