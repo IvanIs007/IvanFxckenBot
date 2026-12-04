@@ -1299,49 +1299,60 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         system_prompt = SYSTEM_PROMPT
         output_tokens = MAX_OUTPUT_TOKENS
 
-    # Exact extraction requests should read stored table sections, not top-K text
-    # search hits that happen to mention the same phrase.
-    if not rp_cfg and "нерегламентированн" in text.casefold():
+    # Resolve follow-ups such as "теперь за первую неделю декабря" against the
+    # last user-specified activity. Never fabricate missing weeks.
+    if not rp_cfg and document_memory.unregulated_context(history, text):
         try:
             sections = await storage.load_document_sections(user_id, name)
             if sections:
-                q = text.casefold().replace("ё", "е")
-                week_words = {
-                    "перв": "первая", "втор": "вторая", "трет": "третья",
-                    "четвер": "четвертая", "пят": "пятая",
-                }
-                picked = []
-                for item in sections:
-                    heading = item["heading"].casefold().replace("ё", "е")
-                    if "ноябр" in q and "ноябр" not in heading:
-                        continue
-                    if "декабр" in q and "декабр" not in heading:
-                        continue
-                    matched = True
-                    for stem, form in week_words.items():
-                        if stem in q and form not in heading :
-                            matched = False
-                    if matched:
-                        picked.append(item)
-                if picked:
+                month, week, unsupported = document_memory.parse_week_request(text)
+                available = sorted({
+                    row["heading"] for row in sections
+                    if document_memory.match_week_section(row["heading"], month, None)
+                })
+                if unsupported:
                     response = (
-                        "📚 Нерегламентированная деятельность из документа "
-                        + sections[0]["filename"] + ":\n\n"
-                        + "\n\n".join(
-                            item["heading"] + "\n"
-                            + item["content"] for item in picked
-                        )
+                        "Такой недели в документе нет. Доступные темы:\n"
+                        + "\n".join(available[:12])
                     )
-                    # Large verbatim excerpts can fill chat history. Store a short
-                    # reference, but send full original table data to the user.
-                    history.append({
-                        "role": "assistant",
-                        "content": f"Извлечены разделы «Нерегламентированная деятельность» из {sections[0]['filename']}: "
-                        + "; ".join(item["heading"] for item in picked),
-                    })
-                    history[:] = history[-MAX_HISTORY_MESSAGES:]
-                    await send_long(message, response)
-                    return
+                elif month and not week:
+                    response = (
+                        "Выбери неделю для нерегламентированной деятельности:\n"
+                        + "\n".join(available[:12])
+                        + "\nМожно запросить «все недели месяца», но ответ будет длинным."
+                    )
+                elif not week:
+                    response = (
+                        "Укажи месяц и неделю. Например: "
+                        "«Нерегламентированная деятельность за первую неделю декабря»."
+                    )
+                else:
+                    picked = [
+                        row for row in sections
+                        if document_memory.match_week_section(row["heading"], month, week)
+                    ]
+                    if not picked:
+                        response = (
+                            "Указанная неделя не найдена в документе. "
+                            "Проверь месяц и номер недели."
+                        )
+                    else:
+                        # Stored original table text, sent verbatim without LLM rewriting.
+                        response = (
+                            "📚 Нерегламентированная деятельность, "
+                            + sections[0]["filename"] + ":\n\n"
+                            + "\n\n".join(
+                                row["heading"] + "\n" + row["content"] for row in picked
+                            )
+                        )
+                history.append({
+                    "role": "assistant",
+                    "content": response[:500] if len(response) > 500
+                    else response,
+                })
+                history[:] = history[-MAX_HISTORY_MESSAGES:]
+                await send_long(message, response)
+                return
         except Exception:
             logger.exception("Structured document section extraction failed")
 
