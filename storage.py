@@ -314,7 +314,8 @@ async def search_document_vectors(owner_id: int, dialog_key: str, model: str,
         )
 
 
-async def load_document_sections(owner_id: int, dialog_key: str):
+async def load_document_sections(owner_id: int, dialog_key: str,
+                                 document_id: int | None = None):
     """Structured sections from most recently uploaded document in this dialog."""
     if pool is None:
         return []
@@ -324,12 +325,12 @@ async def load_document_sections(owner_id: int, dialog_key: str):
                FROM document_sections s
                JOIN user_documents d ON d.id = s.document_id
                WHERE d.owner_id=$1 AND d.dialog_key=$2
-                 AND d.id = (
+                 AND d.id = COALESCE($3::BIGINT, (
                     SELECT id FROM user_documents
                     WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT 1
-                 )
+                 ))
                ORDER BY s.section_no""",
-            owner_id, dialog_key,
+            owner_id, dialog_key, document_id,
         )
 
 
