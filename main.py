@@ -2101,9 +2101,9 @@ async def help_handler(message: Message) -> None:
     ensure_user(user_id)
     await message.answer(
         "📌 Команды и кнопки:\n\n"
-        + "\\n".join(f"/{name} — {description}" for name, description in BOT_COMMANDS)
-        + "\\n\\n"
-        "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\n"
+        + "\n".join(f"/{name} — {description}" for name, description in BOT_COMMANDS)
+        + "\n\n"
+        + "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\n"
         "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\n"
         "Сканированные PDF без текстового слоя пока требуют OCR.\n\n"
         "Кнопки под сообщением дублируют основные действия."
