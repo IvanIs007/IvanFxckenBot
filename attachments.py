@@ -30,7 +30,19 @@ def extract_document(filename: str, data: bytes) -> str:
         lines = [p.text for p in doc.paragraphs if p.text.strip()]
         for table in doc.tables:
             for row in table.rows:
-                lines.append(" | ".join(cell.text for cell in row.cells))
+                # python-docx duplicates the same merged XML cell for every grid slot.
+                # Reading every slot multiplies large table-based documents many times.
+                cells = []
+                seen_cells = set()
+                for cell in row.cells:
+                    cell_key = id(cell._tc)
+                    if cell_key in seen_cells:
+                        continue
+                    seen_cells.add(cell_key)
+                    if cell.text.strip():
+                        cells.append(cell.text.strip())
+                if cells:
+                    lines.append(" | ".join(cells))
         content = "\n".join(lines)
     elif suffix == ".pdf":
         reader = PdfReader(io.BytesIO(data), strict=False)
