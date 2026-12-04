@@ -202,38 +202,93 @@ def _normalize_activity(value: str) -> str:
     return " ".join(re.findall(r"[\wа-яё]+", value.casefold().replace("ё", "е")))
 
 
-def classify_activity_titles(source_chunks: list, sections: list, max_items: int = 35):
-    """Match quoted source titles to the ORIGINAL table column, not model guesses.
+def _quoted_titles(text: str):
+    """Deduplicate exact quoted names; ignore incidental prose."""
+    result = []
+    used = set()
+    for match in re.finditer(r"«([^»\n]{4,115})»", text):
+        title = " ".join(match.group(1).split())
+        key = _normalize_activity(title)
+        if key and len(key) >= 6 and key not in used:
+            used.add(key)
+            result.append((title, key))
+    return result
 
-    A result is only evidence that the quoted title exists inside a saved
-    'Нерегламентированная деятельность' cell. Other titles are not classified.
+
+TOPIC_STOP = {
+    "найди", "занятия", "занятий", "занятие", "какой", "какие",
+    "методички", "методичке", "части", "часть", "связанные",
+    "относятся", "расскажи", "покажи", "основные", "детей",
+    "второй", "первой", "третьей", "четвертой", "документа",
+    "правила", "неделя", "декабрь", "ноябрь",
+}
+
+
+def relevant_sections(sections: list, query: str) -> list:
+    """Resolve the target week using heading and the *original* search topic.
+
+    If no heading has convincing topic overlap, fail closed. Never classify
+    arbitrary fragments against every week in the document.
     """
-    source_text = "\n".join(str(row["content"]) for row in source_chunks)
-    titles = []
-    seen_titles = set()
-    for match in re.finditer(r"«([^»\n]{4,115})»", source_text):
-        raw = " ".join(match.group(1).split())
-        key = _normalize_activity(raw)
-        if key and key not in seen_titles and len(key) >= 6:
-            titles.append((raw, key))
-            seen_titles.add(key)
-    results = []
-    matches_seen = set()
+    query_stems = {
+        token[:5] for token in re.findall(r"[а-яё]{5,}", query.casefold().replace("ё", "е"))
+        if token not in TOPIC_STOP
+    }
+    if not query_stems:
+        return []
+    scored = []
     for section in sections:
+        heading = str(section["heading"]).casefold().replace("ё", "е")
+        heading_stems = {w[:5] for w in re.findall(r"[а-я]{5,}", heading)}
+        overlap = len(query_stems & heading_stems)
+        scored.append((overlap, section))
+    best = max((value for value, _ in scored), default=0)
+    # Require two topic words when possible, else don't pretend to know.
+    minimum = 2 if len(query_stems) >= 2 else 1
+    if best < minimum:
+        return []
+    return [section for score_value, section in scored if score_value == best]
+
+
+def classify_activity_titles(source_chunks: list, sections: list, max_items: int = 35,
+                             *, topic: str = "", answer_text: str = ""):
+    """Map named activities to original Word table headings, without invention.
+
+    Use the names quoted in the prior answer, then require *exact* occurrence
+    as a quoted title in a table cell belonging to the matching topic/week.
+    """
+    titles = _quoted_titles(answer_text)
+    if not titles:
+        return []
+    candidate_titles = {key: raw for raw, key in titles}
+    # The answer must be tied to the same indexed source excerpts.
+    source_titles = {
+        key for row in source_chunks
+        for _, key in _quoted_titles(str(row["content"]))
+    }
+    candidate_titles = {
+        key: raw for key, raw in candidate_titles.items() if key in source_titles
+    }
+    chosen_sections = relevant_sections(sections, topic)
+    if not chosen_sections or not candidate_titles:
+        return []
+    results = []
+    seen = set()
+    for section in chosen_sections:
         for column in str(section["content"]).split("\n\n"):
             header, sep, body = column.partition("\n")
             if not sep or not header.strip() or not body.strip():
                 continue
-            body_normalized = _normalize_activity(body)
-            for raw, title in titles:
-                key = (section["heading"], header.strip(), title)
-                if title in body_normalized and key not in matches_seen:
+            table_titles = {key for _, key in _quoted_titles(body)}
+            for title_key, raw in candidate_titles.items():
+                key = (section["heading"], header.strip(), title_key)
+                if title_key in table_titles and key not in seen:
                     results.append({
                         "title": raw,
                         "category": header.strip(),
                         "week": section["heading"],
                     })
-                    matches_seen.add(key)
+                    seen.add(key)
                     if len(results) >= max_items:
                         return results
     return results
