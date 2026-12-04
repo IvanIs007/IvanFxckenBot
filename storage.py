@@ -267,7 +267,7 @@ async def edit_workspace(owner_id: int, dialog_key: str, operation: str,
                    ON CONFLICT(owner_id, dialog_key, version) DO UPDATE SET
                     payload=EXCLUDED.payload, operation=EXCLUDED.operation""",
                 owner_id, dialog_key, previous["version"],
-                json.dumps(previous["payload"], ensure_ascii=False), operation[:160],
+                json.dumps(json.loads(previous["payload"]) if isinstance(previous["payload"], str) else previous["payload"], ensure_ascii=False), operation[:160],
             )
             await con.execute(
                 """UPDATE document_workspaces SET
