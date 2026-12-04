@@ -1348,7 +1348,17 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                         topic=original_query, answer_text=previous_answer,
                     )
                     filename = source_rows[0]["filename"]
-                    if found:
+                    if document_memory.is_append_activity_categories(text):
+                        if not previous_answer.strip():
+                            response = (
+                                "Не найден предыдущий текст, который нужно дополнить. "
+                                "Сначала запроси список занятий с целями."
+                            )
+                        else:
+                            response = document_memory.append_activity_categories(
+                                previous_answer, found, filename,
+                            )
+                    elif found:
                         response = (
                             f"📚 Классификация по исходным колонкам таблицы "
                             f"«Нерегламентированная деятельность»\n"
@@ -1370,7 +1380,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                             "относятся к регламентированной деятельности. "
                             "Укажи название конкретного занятия или неделю для точной проверки."
                         )
-                    history.append({"role": "assistant", "content": response[:3500]})
+                    history.append({"role": "assistant", "content": response})
                     history[:] = history[-MAX_HISTORY_MESSAGES:]
                     await send_long(message, response)
                     return
@@ -1484,12 +1494,24 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                         sections, previous["last_query"], prior_answer,
                     )
                     if goals:
-                        document_context = "\n\n".join(
-                            f"[Документ: {rows[0]['filename'] if rows else 'неизвестно'}; "
-                            f"тема: {goal['heading']}; рубрика: {goal['category']}; "
-                            f"занятие: {goal['title']}]\n{goal['excerpt']}"
-                            for goal in goals
+                        # These are exact activity descriptions in saved DOCX tables.
+                        # Do not let the model fabricate numbered "fragments" from
+                        # a list of excerpts without actual document chunk IDs.
+                        filename = rows[0]["filename"] if rows else "Документ"
+                        response = (
+                            f"📚 Навыки и цели занятий из «{filename}»:\n\n"
+                            + "\n\n".join(
+                                f"**«{goal['title']}»**\n"
+                                f"Рубрика: {goal['category'].rstrip(':')}\n"
+                                f"Неделя: {goal['heading']}\n"
+                                f"Из документа: {goal['excerpt']}"
+                                for goal in goals
+                            )
                         )
+                        history.append({"role": "assistant", "content": response})
+                        history[:] = history[-MAX_HISTORY_MESSAGES:]
+                        await send_long(message, response)
+                        return
                     else:
                         await send_long(
                             message,
