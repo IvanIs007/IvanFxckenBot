@@ -575,6 +575,8 @@ BOT_COMMANDS = [
     ("workhistory", "🕘 История правок списка"),
     ("workreset", "🧹 Сбросить рабочий список"),
     ("files", "📚 Загруженные документы"),
+    ("exitdoc", "🚪 Выйти из работы с документом"),
+    ("usedoc", "📖 Вернуться к документам"),
     ("index", "🔎 Создать смысловой индекс"),
     ("fragment", "📄 Вывести фрагмент по номеру"),
     ("roleplay", "🎭 Ролевые нейросети"),
@@ -1342,10 +1344,11 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
     model_id = selected_model[user_id]
     rp_cfg = roleplay_config(model_id)
+    doc_mode = (await storage.document_mode_enabled(user_id, name)) if not rp_cfg else False
 
     # Structured working results take precedence over search and model edits.
     # All view changes are versioned in PostgreSQL, source items are immutable.
-    if not rp_cfg:
+    if not rp_cfg and doc_mode:
         try:
             workspace_row = await storage.load_workspace(user_id, name)
             operation = working_state.instruction(text)
@@ -1407,7 +1410,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
     # Editing the previous answer is not a request to search uploaded files.
     # Preserve the source list; never let unrelated PDF/DOCX chunks replace it.
-    if not rp_cfg and not document_memory.wants_activity_categories(text):
+    if not rp_cfg and doc_mode and not document_memory.wants_activity_categories(text):
         intent = response_edit.edit_intent(text)
         if intent:
             prior_history = history[:-1]
@@ -1510,7 +1513,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
     # A numbered source request is a database lookup, never a new LLM search.
     # The number is one-based, exactly as shown in the previous answer.
-    if not rp_cfg:
+    if not rp_cfg and doc_mode:
         number = document_memory.exact_fragment_number(text)
         if number is not None:
             state = await storage.load_search_state(user_id, name)
@@ -1537,7 +1540,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     # Source-grounded classification: read original activity table headings.
     # A retrieved fragment alone does not establish whether an activity belongs
     # to "Общение", "Игровая деятельность", etc.
-    if not rp_cfg and document_memory.wants_activity_categories(text):
+    if not rp_cfg and doc_mode and document_memory.wants_activity_categories(text):
         try:
             state = await storage.load_search_state(user_id, name)
             if state:
@@ -1610,7 +1613,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
     # Resolve follow-ups such as "теперь за первую неделю декабря" against the
     # last user-specified activity. Never fabricate missing weeks.
-    if (not rp_cfg and document_memory.unregulated_context(history, text)
+    if (not rp_cfg and doc_mode and document_memory.unregulated_context(history, text)
             and (document_memory.is_structured_week_request(text)
                  or ("нерегламентированн" in text.casefold()
                      and not document_memory.is_search_followup(text)))):
@@ -1669,7 +1672,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             logger.exception("Structured document section extraction failed")
 
     document_context = ""
-    if not rp_cfg:
+    if not rp_cfg and doc_mode:
         try:
             followup = document_memory.is_search_followup(text)
             previous = await storage.load_search_state(user_id, name) if followup else None
@@ -2152,7 +2155,12 @@ async def new_dialog_handler(message: Message) -> None:
     dialog_summaries[user_id][name] = ""
     active_dialog[user_id] = name
     pending_mode[user_id] = None
-    await message.answer(f"Создан и выбран: {name}")
+    # Explicitly disable document workflows in a new conversation.
+    await storage.clear_document_session_context(user_id, name)
+    await message.answer(
+        f"Создан и выбран: {name}. Чистый чат без памяти других диалогов. "
+        "Фото можно отправлять без подписи."
+    )
 
 
 @router.message(Command("dialogs"))
@@ -3304,6 +3312,49 @@ async def undo_work_command(message: Message) -> None:
                     + working_state.render(previous))
 
 
+@router.message(Command("exitdoc"))
+async def exit_document_mode_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    key = active_dialog[uid]
+    await storage.clear_document_session_context(uid, key)
+    # Older document-grounded assistant replies should not bias general chat
+    # after leaving document mode. Telegram messages and uploaded files remain.
+    dialogs[uid][key] = []
+    dialog_summaries[uid][key] = ""
+    pending_mode[uid] = None
+    await message.answer(
+        "✅ Режим документа выключен для этого диалога. "
+        "История контекста бота сброшена; сообщения Telegram и файлы "
+        "в PostgreSQL не удалены. Теперь можно просто общаться и "
+        "отправлять фото без подписи. /usedoc вернёт поиск по документам."
+    )
+
+
+@router.message(Command("usedoc"))
+async def enable_document_mode_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    key = active_dialog[uid]
+    documents = await storage.list_documents(uid, key)
+    if not documents:
+        await message.answer(
+            "В этом диалоге пока нет документов. "
+            "Отправь PDF или DOCX для работы с ним."
+        )
+        return
+    await storage.set_document_mode(uid, key, True)
+    await message.answer(
+        f"📚 Поиск по документам включён в диалоге «{key}». "
+        f"Сохранённых файлов: {len(documents)}. "
+        "Можно задавать вопросы по ним, /files покажет список."
+    )
+
+
 @router.message(Command("files"))
 async def files_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
@@ -3355,6 +3406,7 @@ async def document_read_handler(message: Message) -> None:
                 user_id, active_dialog[user_id], filename, extracted, parts,
                 sections=sections,
             )
+            await storage.set_document_mode(user_id, active_dialog[user_id], True)
             await status.edit_text(
                 f"📚 Документ сохранён в памяти диалога: {filename}\n"
                 f"Символов: {len(extracted)}; фрагментов: {len(parts)}; ID: {doc_id}. "
