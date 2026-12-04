@@ -86,9 +86,18 @@ async def connect():
             CREATE INDEX IF NOT EXISTS document_chunks_document_idx
             ON document_chunks(document_id, chunk_no)
         """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_sections (
+                document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
+                section_no INTEGER NOT NULL,
+                heading TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY (document_id, section_no)
+            )
+        """)
 
 
-async def save_document(owner_id: int, dialog_key: str, filename: str, content: str, parts: list) -> int:
+async def save_document(owner_id: int, dialog_key: str, filename: str, content: str, parts: list, sections: list | None = None) -> int:
     """Atomic replacement of indexed text for a new upload."""
     if pool is None:
         raise RuntimeError("PostgreSQL не подключён")
@@ -104,6 +113,13 @@ async def save_document(owner_id: int, dialog_key: str, filename: str, content: 
                    VALUES ($1, $2, $3, $4)""",
                 [(doc_id, i, start, chunk) for i, (start, chunk) in enumerate(parts)],
             )
+            if sections:
+                await con.executemany(
+                    """INSERT INTO document_sections(document_id, section_no, heading, content)
+                       VALUES ($1, $2, $3, $4)""",
+                    [(doc_id, index, section["heading"], section["content"])
+                     for index, section in enumerate(sections)],
+                )
             # Cap retained documents per user; cascades to their chunks.
             await con.execute(
                 """DELETE FROM user_documents WHERE id IN (
@@ -128,6 +144,25 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                )
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs,
+        )
+
+
+async def load_document_sections(owner_id: int, dialog_key: str):
+    """Structured sections from most recently uploaded document in this dialog."""
+    if pool is None:
+        return []
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT s.section_no, s.heading, s.content, d.filename
+               FROM document_sections s
+               JOIN user_documents d ON d.id = s.document_id
+               WHERE d.owner_id=$1 AND d.dialog_key=$2
+                 AND d.id = (
+                    SELECT id FROM user_documents
+                    WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT 1
+                 )
+               ORDER BY s.section_no""",
+            owner_id, dialog_key,
         )
 
 
