@@ -1300,9 +1300,38 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         system_prompt = SYSTEM_PROMPT
         output_tokens = MAX_OUTPUT_TOKENS
 
+    # A numbered source request is a database lookup, never a new LLM search.
+    # The number is one-based, exactly as shown in the previous answer.
+    if not rp_cfg:
+        number = document_memory.exact_fragment_number(text)
+        if number is not None:
+            state = await storage.load_search_state(user_id, name)
+            source_id = state["document_id"] if state else None
+            row = await storage.get_document_chunk(user_id, name, number, source_id)
+            if row:
+                response = (
+                    f"📄 {row['filename']} · документ #{row['document_id']}, "
+                    f"фрагмент {number} (символ {row['start_offset'] + 1}):\n\n"
+                    + row["content"]
+                )
+            else:
+                response = (
+                    f"Фрагмент {number} не найден в выбранном документе. "
+                    "Используй номер, указанный в ответе, или команду /fragment 27."
+                )
+            history.append({
+                "role": "assistant", "content": response[:350]
+            })
+            history[:] = history[-MAX_HISTORY_MESSAGES:]
+            await send_long(message, response)
+            return
+
     # Resolve follow-ups such as "теперь за первую неделю декабря" against the
     # last user-specified activity. Never fabricate missing weeks.
-    if not rp_cfg and document_memory.unregulated_context(history, text):
+    if (not rp_cfg and document_memory.unregulated_context(history, text)
+            and (document_memory.is_structured_week_request(text)
+                 or ("нерегламентированн" in text.casefold()
+                     and not document_memory.is_search_followup(text)))):
         try:
             sections = await storage.load_document_sections(user_id, name)
             if sections:
@@ -1378,6 +1407,16 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     await send_long(message, answer)
                     return
             if rows:
+                previous = None
+                search_text = text
+                reference_rows = []
+                if document_memory.is_search_followup(text):
+                    previous = await storage.load_search_state(user_id, name)
+                    if previous:
+                        search_text = previous["last_query"] + "\nУточнение: " + text
+                        reference_rows = await storage.load_search_state_chunks(
+                            user_id, name
+                        )
                 semantic_rows = []
                 try:
                     indexed = await storage.count_document_vectors(
@@ -1385,7 +1424,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     )
                     if indexed:
                         query_vector = (await asyncio.wait_for(
-                            semantic_search.embed_texts([text], OLLAMA_URL, timeout=40),
+                            semantic_search.embed_texts([search_text], OLLAMA_URL, timeout=40),
                             timeout=45,
                         ))[0]
                         semantic_rows = await storage.search_document_vectors(
@@ -1394,13 +1433,34 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                 except Exception:
                     logger.exception("Semantic search unavailable; using lexical fallback")
                 if semantic_rows:
-                    chosen = semantic_search.hybrid_rank(text, rows, semantic_rows, limit=3)
+                    ranked = semantic_search.hybrid_rank(
+                        search_text, rows, semantic_rows, limit=4
+                    )
                 else:
-                    chosen = document_memory.choose_chunks(text, rows, limit=3)
+                    ranked = document_memory.choose_chunks(search_text, rows, limit=4)
+                # Retain up to two source excerpts from the previous search for
+                # pronoun-based questions ("эти занятия", "к какой деятельности").
+                chosen = []
+                seen = set()
+                for row in list(reference_rows[:2]) + ranked:
+                    key = (row["document_id"], row["chunk_no"])
+                    if key not in seen:
+                        chosen.append(row)
+                        seen.add(key)
+                    if len(chosen) == 3:
+                        break
                 document_context = "\n\n".join(
-                    f"[Документ: {row['filename']}; фрагмент {row['chunk_no'] + 1}]\n"
+                    f"[Документ: {row['filename']}; ID: {row['document_id']}; "
+                    f"фрагмент {row['chunk_no'] + 1}]\n"
                     f"{row['content'][:1600]}" for row in chosen
                 )
+                if chosen:
+                    await storage.store_search_state(
+                        user_id, name, chosen[0]["document_id"],
+                        [row["chunk_no"] for row in chosen
+                         if row["document_id"] == chosen[0]["document_id"]],
+                        search_text,
+                    )
         except Exception:
             logger.exception("Document retrieval failed")
     status = await message.answer("Думаю…")
