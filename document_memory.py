@@ -53,3 +53,34 @@ def choose_chunks(query: str, rows: list, limit: int = 4):
     """Simple lexical retrieval, stable tie-breaking by original document order."""
     ranked = sorted(rows, key=lambda row: (-score(query, row["content"]), row["id"]))
     return ranked[:limit]
+
+
+# Document-wide structural questions must not be answered from arbitrary top-K chunks.
+WEEK_HEADING = re.compile(
+    r"(?im)^[ \t]*((?:ЯНВАРЬ|ФЕВРАЛЬ|МАРТ|АПРЕЛЬ|МАЙ|ИЮНЬ|ИЮЛЬ|"
+    r"АВГУСТ|СЕНТЯБРЬ|ОКТЯБРЬ|НОЯБРЬ|ДЕКАБРЬ)"
+    r"\.\s*(?:Первая|Вторая|Третья|Четвертая|Четвёртая|Пятая)"
+    r"\s+неделя\.\s*Тема(?:\s+недели)?:\s*[^\n|]+)"
+)
+
+
+def is_outline_request(query: str) -> bool:
+    text = query.casefold()
+    return (
+        any(x in text for x in ("раздел", "оглавлен", "содержани", "структур", "темы", "тематическ"))
+        and any(x in text for x in ("перечисл", "основн", "все ", "какие", "покажи", "полный", "назови", "список"))
+    )
+
+
+def extract_outline(rows: list) -> list[str]:
+    """Collect all weekly headings throughout a document, including its last pages."""
+    seen = set()
+    result = []
+    for row in rows:
+        for match in WEEK_HEADING.finditer(row["content"]):
+            title = " ".join(match.group(1).split())
+            key = title.casefold()
+            if key not in seen:
+                seen.add(key)
+                result.append(title)
+    return result
