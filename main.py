@@ -12,6 +12,7 @@ import developer_agent
 import attachments
 import document_memory
 import response_edit
+import working_state
 import semantic_search
 import telegram_format
 import storage
@@ -1273,6 +1274,55 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     model_id = selected_model[user_id]
     rp_cfg = roleplay_config(model_id)
 
+    # Structured working results have priority over model inference and old text
+    # editing. Presentation changes are reversible; source fields stay intact.
+    if not rp_cfg:
+        try:
+            workspace_row = await storage.load_workspace(user_id, name)
+            if workspace_row:
+                workspace = workspace_row["payload"]
+                edit = working_state.instruction(text)
+                if edit:
+                    updated = working_state.apply(workspace, text)
+                    if updated is None:
+                        await message.answer("Нельзя скрыть абсолютно все поля рабочего списка.")
+                        return
+                    saved = await storage.edit_workspace(
+                        user_id, name, text, updated, workspace_row["version"],
+                    )
+                    if not saved:
+                        await message.answer(
+                            "Список уже изменён другим запросом. Повтори команду."
+                        )
+                        return
+                    answer = working_state.render(updated)
+                    history.append({"role": "assistant", "content": answer})
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, answer)
+                    return
+                if working_state.is_goal_question(text):
+                    answer = working_state.render(
+                        working_state.view_for_question(workspace, text)
+                    )
+                    history.append({"role": "assistant", "content": answer})
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, answer)
+                    return
+                if working_state.is_rubric_question(text):
+                    rubric_view = dict(workspace, visible_fields=["name", "rubric"])
+                    answer = working_state.render(rubric_view)
+                    history.append({"role": "assistant", "content": answer})
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, answer)
+                    return
+        except Exception:
+            logger.exception("Structured workspace action failed")
+            await message.answer(
+                "Не удалось изменить сохранённый рабочий список. "
+                "Исходные данные не изменены; проверь журнал бота."
+            )
+            return
+
     # Editing the previous answer is not a request to search uploaded files.
     # Preserve the source list; never let unrelated PDF/DOCX chunks replace it.
     if not rp_cfg and not document_memory.wants_activity_categories(text):
@@ -1708,6 +1758,34 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             history.pop()
         await status.edit_text(f"Ошибка запроса: {exc}")
         return
+
+    # Ground an editable result in verified table entries from this file.
+    # This happens only for a NEW document search, never during follow-ups or
+    # when the response is already an edit of a structured result.
+    if not rp_cfg and document_context:
+        try:
+            state = await storage.load_search_state(user_id, name)
+            if state and not document_memory.is_search_followup(text):
+                source_document_id = state["document_id"]
+                sections = await storage.load_document_sections(
+                    user_id, name, document_id=source_document_id,
+                )
+                if sections:
+                    filename = sections[0]["filename"]
+                    generated = working_state.make_workspace(
+                        source_document_id, filename, text, answer, sections,
+                    )
+                    if generated:
+                        await storage.replace_workspace(
+                            user_id, name, source_document_id, generated,
+                        )
+                    else:
+                        # New unrelated search must not reuse an old result.
+                        await storage.clear_workspace(user_id, name)
+                else:
+                    await storage.clear_workspace(user_id, name)
+        except Exception:
+            logger.exception("Could not ground new document workspace")
 
     history.append({"role": "assistant", "content": answer})
     if rp_cfg and not rp_cfg.get("local_style") and is_owner(user_id):
