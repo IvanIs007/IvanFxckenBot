@@ -1399,12 +1399,23 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     "Если в отрывках нет ответа, не выдумывай."
                 ),
             }]
-        answer = await ask_ai(
-            request_history,
-            model_id,
-            system_prompt=system_prompt,
-            max_tokens=output_tokens,
-            allow_cloud_fallback=is_owner(user_id) and not (rp_cfg and rp_cfg.get("local_style")),
+        # Local document Q&A is bounded: avoid multi-minute generations and
+        # never silently upload document excerpts to a fallback cloud model.
+        if document_context:
+            request_history = request_history[-7:]
+        answer = await asyncio.wait_for(
+            ask_ai(
+                request_history,
+                model_id,
+                system_prompt=system_prompt,
+                max_tokens=min(output_tokens, 1100) if document_context else output_tokens,
+                allow_cloud_fallback=(
+                    is_owner(user_id)
+                    and not document_context
+                    and not (rp_cfg and rp_cfg.get("local_style"))
+                ),
+            ),
+            timeout=180 if document_context else max(LOCAL_TIMEOUT + 40, 280),
         )
     except Exception as exc:
         logger.exception("AI request failed")
