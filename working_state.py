@@ -96,7 +96,23 @@ def make_workspace(document_id: int, filename: str, topic: str, answer: str,
         "document_id": document_id,
         "items": items,
         "visible_fields": ["name", "rubric", "goal"],
+        "quote_names": False,
     }
+
+
+def formatting_instruction(query: str) -> str | None:
+    """Styling a saved list is different from selecting its fields."""
+    t = query.casefold().replace("ё", "е")
+    refers_to_names = any(x in t for x in ("назван", "наименован", "имен", "заголовк"))
+    refers_to_quotes = any(x in t for x in ("кавыч", "ковыч", "«", "»"))
+    if not (refers_to_names and refers_to_quotes):
+        return None
+    if any(x in t for x in ("убер", "удал", "сними", "без кавыч", "без ковыч")):
+        return "quotes_off"
+    if any(x in t for x in ("сделай", "возьми", "заключи", "оформ",
+                           "добав", "постав", "выдели", "пиши")):
+        return "quotes_on"
+    return None
 
 
 def instruction(query: str) -> tuple[str, list[str] | None] | None:
@@ -105,6 +121,8 @@ def instruction(query: str) -> tuple[str, list[str] | None] | None:
     # Fresh document searches must never be treated as edits of an old list.
     if re.match(r"^\s*(?:найди|отыщи|поищи|разыщи|найдите)\b", t):
         return None
+    if formatting_instruction(query):
+        return "format", None
     edit_verb = any(x in t for x in (
         "остав", "убер", "удал", "покаж", "вывед", "добав", "верни",
         "скрой", "только", "показыв", "без ", "сделай",
@@ -143,6 +161,10 @@ def apply(workspace: dict, query: str) -> dict | None:
     if action is None:
         return None
     op, fields = action
+    result = copy.deepcopy(workspace)
+    if op == "format":
+        result["quote_names"] = formatting_instruction(query) == "quotes_on"
+        return result
     view = [key for key in FIELDS if key in workspace.get("visible_fields", [])]
     if op == "set":
         view = fields
@@ -152,7 +174,6 @@ def apply(workspace: dict, query: str) -> dict | None:
         view = [key for key in view if key not in fields]
     if not view:
         return None
-    result = copy.deepcopy(workspace)
     result["visible_fields"] = view
     return result
 
@@ -185,10 +206,12 @@ def view_for_question(workspace: dict, question: str) -> dict:
 def render(workspace: dict) -> str:
     view = workspace.get("visible_fields") or ["name", "rubric", "goal"]
     items = workspace.get("items") or []
+    labels = {"name": "название", "rubric": "рубрика",
+              "goal": "цель", "week": "неделя"}
     lines = [
         f"📚 Рабочий список: {workspace.get('topic', 'занятия')}",
         f"Документ: {workspace.get('filename', 'не указан')}",
-        f"Подтверждённых занятий: {len(items)}. Поля: {', '.join(view)}.",
+        f"Подтверждённых занятий: {len(items)}. Поля: {', '.join(labels[f] for f in view)}.",
         "",
     ]
     names = {"name": "Название", "rubric": "Рубрика",
@@ -199,6 +222,8 @@ def render(workspace: dict) -> str:
             value = str(item.get(field) or "").strip()
             if not value:
                 value = "Не указано в подтверждённом источнике"
+            if field == "name" and workspace.get("quote_names", False):
+                value = "«" + value.strip("«»") + "»"
             block.append(f"{names[field]}: {value}")
         lines.append("\n".join(block))
     lines.append(
