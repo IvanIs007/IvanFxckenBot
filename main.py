@@ -3178,6 +3178,31 @@ async def workstart_command(message: Message) -> None:
     )
 
 
+@router.message(Command("workhistory"))
+async def workhistory_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    key = active_dialog[uid]
+    workspace = await storage.load_workspace(uid, key)
+    if workspace is None:
+        await message.answer("Рабочий список не найден. Создай его через /workstart.")
+        return
+    versions = await storage.list_workspace_versions(uid, key)
+    if not versions:
+        await message.answer(
+            "Рабочий список существует, но изменений вида пока не было. "
+            "Команда /work покажет его содержимое."
+        )
+        return
+    lines = ["📝 История изменения рабочего списка:"]
+    for row in versions:
+        lines.append(f"• Версия {row['version']}: {row['operation']}")
+    lines.append("Для отмены последней правки используй /undo.")
+    await send_long(message, "\n".join(lines))
+
+
 @router.message(Command("workreset"))
 async def workreset_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
