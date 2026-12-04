@@ -10,7 +10,7 @@ from docx import Document
 from pypdf import PdfReader
 
 MAX_FILE_BYTES = 12 * 1024 * 1024
-MAX_TEXT_CHARS = 18000
+MAX_TEXT_CHARS = 9000
 MAX_PDF_PAGES = 35
 VISION_MODEL = "qwen3-vl:4b"
 
@@ -45,7 +45,7 @@ def extract_document(filename: str, data: bytes) -> str:
     if not content.strip():
         raise ValueError("Текст не найден. Возможно, это скан без текстового слоя; нужен OCR.")
     if len(content) > MAX_TEXT_CHARS:
-        content = content[:MAX_TEXT_CHARS] + "\n[Текст сокращён до 18 000 символов.]"
+        content = content[:MAX_TEXT_CHARS] + "\n[Текст сокращён до 9 000 символов.]"
     return content
 
 
