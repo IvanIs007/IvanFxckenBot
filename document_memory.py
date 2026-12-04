@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import re
 
-CHUNK_SIZE = 2400
-OVERLAP = 260
-MAX_CHUNKS = 500
+CHUNK_SIZE = 3600
+OVERLAP = 220
+MAX_CHUNKS = 3000
 WORD = re.compile(r"[\wа-яё]{3,}", re.IGNORECASE)
 STOP = {"это", "как", "для", "что", "или", "при", "его", "она", "они", "все", "the", "and", "with", "где", "какие", "пункт", "документ", "подробнее", "расскажи"}
 
