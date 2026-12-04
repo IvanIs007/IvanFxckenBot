@@ -203,7 +203,53 @@ def _normalize_activity(value: str) -> str:
 
 
 def _quoted_titles(text: str):
-    """Deduplicate exact quoted names; ignore incidental prose."""
+    """Extract names from Russian quotation marks and quoted activity names."""
+    result = []
+    used = set()
+    pattern = r"«([^»\n]{4,115})»|[\"“]([^\"”\n]{4,115})[\"”]"
+    for match in re.finditer(pattern, text):
+        raw_title = match.group(1) or match.group(2)
+        title = " ".join(raw_title.split())
+        key = _normalize_activity(title)
+        if key and len(key) >= 6 and key not in used:
+            used.add(key)
+            result.append((title, key))
+    return result
+
+
+def is_append_activity_categories(query: str) -> bool:
+    text = query.casefold()
+    return (
+        any(token in text for token in ("добав", "дополни", "допиши", "вставь"))
+        and any(token in text for token in ("деятельност", "рубри", "категори"))
+    )
+
+
+def append_activity_categories(original: str, categories: list, filename: str) -> str:
+    """Preserve the previous response verbatim, append a source-backed appendix."""
+    items = ["**Дополнение: виды нерегламентированной деятельности**",
+             f"Источник: {filename}"]
+    if categories:
+        items.extend(
+            f"• «{item['title']}»: {item['category'].rstrip(':')} "
+            f"({item['week']})"
+            for item in categories
+        )
+        items.append(
+            "Указаны только подтверждённые совпадения с исходной таблицей. "
+            "Для остальных занятий рубрика не установлена."
+        )
+    else:
+        items.append(
+            "Ни для одного из перечисленных занятий не удалось подтвердить "
+            "рубрику в таблице соответствующей недели. "
+            "Это не означает, что занятия регламентированные."
+        )
+    return original.rstrip() + "\n\n" + "\n".join(items)
+
+
+def _legacy_quoted_titles(text: str):
+    """Compatibility placeholder for callers preferring guillemet-only matching."""
     result = []
     used = set()
     for match in re.finditer(r"«([^»\n]{4,115})»", text):
