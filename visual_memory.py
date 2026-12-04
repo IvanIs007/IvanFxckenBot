@@ -145,3 +145,25 @@ def recent_refinements(history: list[dict], max_count: int = 3) -> list[str]:
         if len(items) >= max_count:
             break
     return list(reversed(items))
+
+
+
+def strip_visual_exchanges(history: list[dict]) -> list[dict]:
+    """Forget image prompts, corrections, and their answers; preserve normal chat."""
+    cleaned = []
+    omit_assistant = False
+    for message in history:
+        role = message.get("role")
+        content = str(message.get("content", ""))
+        if role == "user" and content.startswith(
+            ("[Изображение]", "[Уточнение изображения]")
+        ):
+            omit_assistant = True
+            continue
+        if omit_assistant and role == "assistant":
+            omit_assistant = False
+            continue
+        if role == "user":
+            omit_assistant = False
+        cleaned.append(message)
+    return cleaned
