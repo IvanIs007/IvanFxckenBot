@@ -1305,21 +1305,21 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         try:
             sections = await storage.load_document_sections(user_id, name)
             if sections:
-                q = text.casefold()
+                q = text.casefold().replace("ё", "е")
                 week_words = {
                     "перв": "первая", "втор": "вторая", "трет": "третья",
                     "четвер": "четвертая", "пят": "пятая",
                 }
                 picked = []
                 for item in sections:
-                    heading = item["heading"].casefold()
+                    heading = item["heading"].casefold().replace("ё", "е")
                     if "ноябр" in q and "ноябр" not in heading:
                         continue
                     if "декабр" in q and "декабр" not in heading:
                         continue
                     matched = True
                     for stem, form in week_words.items():
-                        if stem in q and form not in heading and not (stem == "четвер" and "четвёртая" in heading):
+                        if stem in q and form not in heading :
                             matched = False
                     if matched:
                         picked.append(item)
