@@ -237,3 +237,24 @@ def classify_activity_titles(source_chunks: list, sections: list, max_items: int
                     if len(results) >= max_items:
                         return results
     return results
+
+
+PART_NAMES = {
+    "перв": 1, "втор": 2, "трет": 3, "четвер": 4,
+    "пят": 5, "шест": 6,
+}
+
+
+def requested_document_part(query: str) -> int | None:
+    """Resolve explicit 'во второй части' to a source file, not just RAG ranking."""
+    text = query.casefold().replace("ё", "е")
+    for stem, number in PART_NAMES.items():
+        if re.search(r"\b(?:в|во|из)\s+" + stem + r"\w*\s+част[ьи]", text):
+            return number
+    match = re.search(r"\bчаст[ьи]\s*(?:№|#)?\s*(\d{1,2})\b", text)
+    return int(match.group(1)) if match else None
+
+
+def filename_matches_part(filename: str, part: int) -> bool:
+    value = filename.casefold()
+    return bool(re.search(r"(?:_|-)" + str(part) + r"(?:_|-)(?:chast|part)\b", value))
