@@ -184,3 +184,56 @@ def is_structured_week_request(query: str) -> bool:
     )):
         return False
     return is_week_followup(query)
+
+
+def wants_activity_categories(query: str) -> bool:
+    """Distinguish a source-based table classification from general definitions."""
+    text = query.casefold()
+    return (
+        ("деятельност" in text or "рубри" in text or "категори" in text)
+        and any(w in text for w in (
+            "какой", "каким", "относят", "распредел", "классифицир",
+            "эти занятия", "какие", "где",
+        ))
+    )
+
+
+def _normalize_activity(value: str) -> str:
+    return " ".join(re.findall(r"[\wа-яё]+", value.casefold().replace("ё", "е")))
+
+
+def classify_activity_titles(source_chunks: list, sections: list, max_items: int = 35):
+    """Match quoted source titles to the ORIGINAL table column, not model guesses.
+
+    A result is only evidence that the quoted title exists inside a saved
+    'Нерегламентированная деятельность' cell. Other titles are not classified.
+    """
+    source_text = "\n".join(str(row["content"]) for row in source_chunks)
+    titles = []
+    seen_titles = set()
+    for match in re.finditer(r"«([^»\n]{4,115})»", source_text):
+        raw = " ".join(match.group(1).split())
+        key = _normalize_activity(raw)
+        if key and key not in seen_titles and len(key) >= 6:
+            titles.append((raw, key))
+            seen_titles.add(key)
+    results = []
+    matches_seen = set()
+    for section in sections:
+        for column in str(section["content"]).split("\n\n"):
+            header, sep, body = column.partition("\n")
+            if not sep or not header.strip() or not body.strip():
+                continue
+            body_normalized = _normalize_activity(body)
+            for raw, title in titles:
+                key = (section["heading"], header.strip(), title)
+                if title in body_normalized and key not in matches_seen:
+                    results.append({
+                        "title": raw,
+                        "category": header.strip(),
+                        "week": section["heading"],
+                    })
+                    matches_seen.add(key)
+                    if len(results) >= max_items:
+                        return results
+    return results
