@@ -59,6 +59,88 @@ async def connect():
             CREATE INDEX IF NOT EXISTS roleplay_examples_owner_idx
             ON roleplay_examples(owner_id, id DESC)
         """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS user_documents (
+                id BIGSERIAL PRIMARY KEY,
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                char_count INTEGER NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """)
+        await con.execute("""
+            CREATE INDEX IF NOT EXISTS user_documents_dialog_idx
+            ON user_documents(owner_id, dialog_key, id DESC)
+        """)
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                id BIGSERIAL PRIMARY KEY,
+                document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
+                chunk_no INTEGER NOT NULL,
+                start_offset INTEGER NOT NULL,
+                content TEXT NOT NULL
+            )
+        """)
+        await con.execute("""
+            CREATE INDEX IF NOT EXISTS document_chunks_document_idx
+            ON document_chunks(document_id, chunk_no)
+        """)
+
+
+async def save_document(owner_id: int, dialog_key: str, filename: str, content: str, parts: list) -> int:
+    """Atomic replacement of indexed text for a new upload."""
+    if pool is None:
+        raise RuntimeError("PostgreSQL не подключён")
+    async with pool.acquire() as con:
+        async with con.transaction():
+            doc_id = await con.fetchval(
+                """INSERT INTO user_documents(owner_id, dialog_key, filename, char_count)
+                   VALUES ($1, $2, $3, $4) RETURNING id""",
+                owner_id, dialog_key, filename[:240], len(content),
+            )
+            await con.executemany(
+                """INSERT INTO document_chunks(document_id, chunk_no, start_offset, content)
+                   VALUES ($1, $2, $3, $4)""",
+                [(doc_id, i, start, chunk) for i, (start, chunk) in enumerate(parts)],
+            )
+            # Cap retained documents per user; cascades to their chunks.
+            await con.execute(
+                """DELETE FROM user_documents WHERE id IN (
+                    SELECT id FROM user_documents WHERE owner_id=$1
+                    ORDER BY id DESC OFFSET 20
+                )""", owner_id,
+            )
+    return doc_id
+
+
+async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int = 3):
+    """Fetch chunks from recent documents in this dialog, never other users' files."""
+    if pool is None:
+        return []
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT c.id, c.chunk_no, c.content, d.id AS document_id, d.filename
+               FROM document_chunks c JOIN user_documents d ON d.id=c.document_id
+               WHERE d.owner_id=$1 AND d.dialog_key=$2 AND d.id IN (
+                   SELECT id FROM user_documents
+                   WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT $3
+               )
+               ORDER BY c.id""",
+            owner_id, dialog_key, limit_docs,
+        )
+
+
+async def list_documents(owner_id: int, dialog_key: str):
+    if pool is None:
+        return []
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT id, filename, char_count, created_at FROM user_documents
+               WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT 20""",
+            owner_id, dialog_key,
+        )
+
 
 
 async def save_roleplay_example(owner_id: int, prompt: str, response: str, source_model: str) -> None:
