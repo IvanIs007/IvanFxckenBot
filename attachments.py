@@ -9,16 +9,16 @@ import httpx
 from docx import Document
 from pypdf import PdfReader
 
-MAX_FILE_BYTES = 12 * 1024 * 1024
-MAX_TEXT_CHARS = 9000
-MAX_PDF_PAGES = 35
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_TEXT_CHARS = 1200000
+MAX_PDF_PAGES = 400
 VISION_MODEL = "qwen3-vl:4b"
 
 
 def extract_document(filename: str, data: bytes) -> str:
     """Extract text only. Never execute content embedded in uploaded files."""
     if len(data) > MAX_FILE_BYTES:
-        raise ValueError("Файл слишком большой (максимум 12 МБ).")
+        raise ValueError("Файл слишком большой (максимум 20 МБ).")
     suffix = Path(filename).suffix.casefold()
     if suffix in (".txt", ".md", ".csv", ".json", ".log", ".py"):
         try:
@@ -45,7 +45,7 @@ def extract_document(filename: str, data: bytes) -> str:
     if not content.strip():
         raise ValueError("Текст не найден. Возможно, это скан без текстового слоя; нужен OCR.")
     if len(content) > MAX_TEXT_CHARS:
-        content = content[:MAX_TEXT_CHARS] + "\n[Текст сокращён до 9 000 символов.]"
+        content = content[:MAX_TEXT_CHARS] + "\n[Текст сокращён до 1 200 000 символов.]"
     return content
 
 
