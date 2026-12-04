@@ -312,7 +312,7 @@ async def undo_workspace(owner_id: int, dialog_key: str):
                    payload=$3::jsonb, version=$4, updated_at=NOW()
                    WHERE owner_id=$1 AND dialog_key=$2""",
                 owner_id, dialog_key,
-                json.dumps(previous["payload"], ensure_ascii=False),
+                json.dumps(json.loads(previous["payload"]) if isinstance(previous["payload"], str) else previous["payload"], ensure_ascii=False),
                 previous["version"],
             )
             await con.execute(
