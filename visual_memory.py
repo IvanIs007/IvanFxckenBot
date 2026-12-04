@@ -5,8 +5,6 @@ question. No image category is hardcoded (including payments or balances).
 """
 from __future__ import annotations
 
-import re
-
 
 DEFAULT_IMAGE_QUESTION = (
     "Опиши, что изображено. Если есть читаемый текст, "
@@ -50,17 +48,12 @@ def observation_focus(question: str = "") -> str:
     )
 
 
-def image_was_recent(history: list[dict], max_user_turns: int = 3) -> bool:
-    """Avoid hijacking unrelated chat by a very old image."""
-    user_turns = 0
-    for message in reversed(history[-20:]):
-        if message.get("role") != "user":
-            continue
-        if str(message.get("content", "")).startswith("[Изображение]"):
-            return True
-        user_turns += 1
-        if user_turns > max_user_turns:
-            break
+def image_was_recent(history: list[dict]) -> bool:
+    """Implicit followups only follow an image turn, not unrelated conversation."""
+    for message in reversed(history):
+        if message.get("role") == "user":
+            text = str(message.get("content", ""))
+            return text.startswith(("[Изображение]", "[Уточнение изображения]"))
     return False
 
 
@@ -80,7 +73,8 @@ def is_image_followup(question: str, history: list[dict],
     # Short referential followups immediately after image analysis.
     if allow_implicit and len(q) <= 120 and (
         q.startswith(IMPLICIT_IMAGE_REFERENCES)
-        or any(q.startswith(prefix) for prefix in ("а ", "и ", "но "))
+        or q.startswith(("а почему", "а сколько", "а если", "а это",
+                         "а на ", "и что", "но почему"))
     ):
         return True
     return False
@@ -144,6 +138,8 @@ def recent_refinements(history: list[dict], max_count: int = 3) -> list[str]:
         value = str(msg.get("content", ""))
         if value.startswith("[Изображение]"):
             break
+        if value.startswith("[Уточнение изображения]"):
+            value = value.removeprefix("[Уточнение изображения]").strip()
         if not value.startswith("/") and value.strip():
             items.append(value)
         if len(items) >= max_count:
