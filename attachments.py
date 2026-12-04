@@ -136,6 +136,14 @@ async def describe_image(data: bytes, question: str, ollama_url: str,
             "prompt": visual_prompt, "images": [image],
             "options": options, "keep_alive": "5m",
         }),
+        # Compatibility: older Ollama builds may reject the think property.
+        ("chat", "/api/chat", {
+            "model": model, "stream": False,
+            "messages": [{"role": "user", "content": prompt,
+                          "images": [image]}],
+            "options": {"num_predict": 1800, "num_ctx": 4096},
+            "keep_alive": "5m",
+        }),
     ]
     errors = []
     async with httpx.AsyncClient(
@@ -166,7 +174,7 @@ async def describe_image(data: bytes, question: str, ollama_url: str,
             except (httpx.HTTPError, ValueError) as exc:
                 errors.append(f"{endpoint}: {type(exc).__name__}: {str(exc)[:160]}")
     raise RuntimeError(
-        "Визуальная модель не смогла сформировать ответ после двух попыток: "
+        "Визуальная модель не смогла сформировать ответ после повторных попыток: "
         + "; ".join(errors)
     )
 
