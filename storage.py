@@ -101,6 +101,16 @@ async def connect():
             ON document_vectors(document_id, model)
         """)
         await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_search_state (
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                document_id BIGINT REFERENCES user_documents(id) ON DELETE CASCADE,
+                chunk_numbers INTEGER[] NOT NULL DEFAULT ARRAY[]::INTEGER[],
+                last_query TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(owner_id, dialog_key)
+            )
+        """)
+        await con.execute("""
             CREATE TABLE IF NOT EXISTS document_sections (
                 document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
                 section_no INTEGER NOT NULL,
@@ -158,6 +168,69 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                )
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs,
+        )
+
+
+async def get_document_chunk(owner_id: int, dialog_key: str, chunk_no: int,
+                             document_id: int | None = None):
+    """Fetch exact one-based fragment number from an authorized document."""
+    if chunk_no < 1:
+        return None
+    async with pool.acquire() as con:
+        return await con.fetchrow(
+            """SELECT d.id AS document_id, d.filename, c.chunk_no,
+                      c.content, c.start_offset
+               FROM document_chunks c JOIN user_documents d ON d.id=c.document_id
+               WHERE d.owner_id=$1 AND d.dialog_key=$2 AND c.chunk_no=$3
+                 AND d.id = COALESCE($4::BIGINT, (
+                    SELECT id FROM user_documents WHERE owner_id=$1 AND dialog_key=$2
+                    ORDER BY id DESC LIMIT 1))
+               LIMIT 1""",
+            owner_id, dialog_key, chunk_no - 1, document_id,
+        )
+
+
+async def store_search_state(owner_id: int, dialog_key: str, document_id: int,
+                             chunk_numbers: list[int], query: str):
+    """Persist source pointers, not unverified generated summaries."""
+    async with pool.acquire() as con:
+        await con.execute(
+            """INSERT INTO document_search_state(
+                   owner_id, dialog_key, document_id, chunk_numbers, last_query
+               ) VALUES($1,$2,$3,$4,$5)
+               ON CONFLICT(owner_id, dialog_key) DO UPDATE SET
+                 document_id=EXCLUDED.document_id,
+                 chunk_numbers=EXCLUDED.chunk_numbers,
+                 last_query=EXCLUDED.last_query""",
+            owner_id, dialog_key, document_id, chunk_numbers[:6], query[:700],
+        )
+
+
+async def load_search_state(owner_id: int, dialog_key: str):
+    async with pool.acquire() as con:
+        return await con.fetchrow(
+            """SELECT s.document_id, s.chunk_numbers, s.last_query
+               FROM document_search_state s JOIN user_documents d
+                 ON d.id=s.document_id
+               WHERE s.owner_id=$1 AND s.dialog_key=$2
+                 AND d.owner_id=$1 AND d.dialog_key=$2""",
+            owner_id, dialog_key,
+        )
+
+
+async def load_search_state_chunks(owner_id: int, dialog_key: str):
+    """Return stored last-search excerpts in the original retrieval order."""
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT c.id, c.chunk_no, c.content, d.id AS document_id, d.filename
+               FROM document_search_state s
+               JOIN user_documents d ON d.id=s.document_id
+               JOIN document_chunks c ON c.document_id=d.id
+               WHERE s.owner_id=$1 AND s.dialog_key=$2
+                 AND d.owner_id=$1 AND d.dialog_key=$2
+                 AND c.chunk_no=ANY(s.chunk_numbers)
+               ORDER BY array_position(s.chunk_numbers, c.chunk_no)""",
+            owner_id, dialog_key,
         )
 
 
