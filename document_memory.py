@@ -84,3 +84,59 @@ def extract_outline(rows: list) -> list[str]:
                 seen.add(key)
                 result.append(title)
     return result
+
+
+WEEK_STEMS = {
+    "перв": "первая", "втор": "вторая", "трет": "третья",
+    "четвер": "четвертая", "пят": "пятая",
+}
+WEEK_NUMBERS = {
+    "1": "первая", "2": "вторая", "3": "третья",
+    "4": "четвертая", "5": "пятая",
+}
+MONTH_STEMS = {"ноябр": "ноябрь", "декабр": "декабрь"}
+
+
+def parse_week_request(query: str):
+    """Return requested month, week and unsupported ordinal from user's wording."""
+    text = query.casefold().replace("ё", "е")
+    month = next((name for stem, name in MONTH_STEMS.items() if stem in text), None)
+    matched_week = None
+    for stem, week in WEEK_STEMS.items():
+        if stem in text:
+            matched_week = week
+            break
+    if matched_week is None:
+        match = re.search(r"\b([1-9])\s*(?:-?й|-?ю|-?ую)?\s+недел", text)
+        if match:
+            matched_week = WEEK_NUMBERS.get(match.group(1))
+    unsupported = bool(re.search(r"\b(?:шест\w*|седьм\w*|восьм\w*|девят\w*|десят\w*)\s+недел", text))
+    return month, matched_week, unsupported
+
+
+def is_week_followup(query: str) -> bool:
+    text = query.casefold()
+    return "недел" in text or any(stem in text for stem in MONTH_STEMS)
+
+
+def match_week_section(heading: str, month: str | None, week: str | None) -> bool:
+    text = heading.casefold().replace("ё", "е")
+    if month and month not in text:
+        return False
+    if week and week not in text:
+        return False
+    return True
+
+
+def unregulated_context(history: list, current_text: str) -> bool:
+    """Keep prior user's document-extraction topic across short followups."""
+    if "нерегламентированн" in current_text.casefold():
+        return True
+    if not is_week_followup(current_text):
+        return False
+    previous_user = [
+        str(item.get("content", "")).casefold()
+        for item in history[:-1]
+        if item.get("role") == "user"
+    ][-8:]
+    return any("нерегламентированн" in item for item in previous_user)
