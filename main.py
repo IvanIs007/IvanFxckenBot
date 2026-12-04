@@ -1448,6 +1448,18 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             followup = document_memory.is_search_followup(text)
             previous = await storage.load_search_state(user_id, name) if followup else None
             locked_doc_id = previous["document_id"] if previous else None
+            if not previous:
+                requested_part = document_memory.requested_document_part(text)
+                if requested_part is not None:
+                    documents = await storage.list_documents(user_id, name)
+                    matched_document = next(
+                        (doc for doc in documents if document_memory.filename_matches_part(
+                            doc["filename"], requested_part
+                        )),
+                        None,
+                    )
+                    if matched_document:
+                        locked_doc_id = matched_document["id"]
             rows = await storage.search_document_chunks(
                 user_id, name, document_id=locked_doc_id,
             )
