@@ -79,6 +79,36 @@ class WorkspaceTests(unittest.TestCase):
             "Найди занятия по безопасности дорожного движения"
         ))
 
+    def test_new_search_with_edit_words_does_not_modify_old_workspace(self):
+        self.assertIsNone(ws.instruction(
+            "Найди занятия и добавь названия к списку из другой методички"
+        ))
+        self.assertIsNone(ws.instruction(
+            "Поищи занятия с названиями и целями в четвертой части"
+        ))
+
+    def test_restore_fields_without_retrieval(self):
+        without_names = ws.apply(
+            self.base, "оставь только рубрику и цель"
+        )
+        with_names = ws.apply(
+            without_names, "теперь добавь названия занятий"
+        )
+        self.assertEqual(len(with_names["items"]), len(self.base["items"]))
+        self.assertEqual(with_names["items"], self.base["items"])
+        self.assertEqual(with_names["visible_fields"], ["name", "rubric", "goal"])
+        all_fields = ws.apply(with_names, "верни все поля")
+        self.assertEqual(all_fields["visible_fields"], ["name", "rubric", "goal", "week"])
+        self.assertEqual(all_fields["items"], self.base["items"])
+
+    def test_distinct_source_identity(self):
+        duplicates = [i for i in self.base["items"] if i["name"] == "Улица. Дорога"]
+        self.assertEqual(len(duplicates), 2)
+        self.assertNotEqual(duplicates[0]["rubric"], duplicates[1]["rubric"])
+        self.assertEqual(
+            {i["source"]["section_no"] for i in duplicates}, {2}
+        )
+
     def test_pronoun_followup(self):
         self.assertTrue(ws.is_goal_question("Какие цели у этих занятий?"))
         self.assertTrue(ws.is_rubric_question(
