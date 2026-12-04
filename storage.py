@@ -86,6 +86,20 @@ async def connect():
             CREATE INDEX IF NOT EXISTS document_chunks_document_idx
             ON document_chunks(document_id, chunk_no)
         """)
+        await con.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_vectors (
+                document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
+                chunk_no INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                embedding vector(1024) NOT NULL,
+                PRIMARY KEY (document_id, chunk_no, model)
+            )
+        """)
+        await con.execute("""
+            CREATE INDEX IF NOT EXISTS document_vectors_doc_model_idx
+            ON document_vectors(document_id, model)
+        """)
         await con.execute("""
             CREATE TABLE IF NOT EXISTS document_sections (
                 document_id BIGINT NOT NULL REFERENCES user_documents(id) ON DELETE CASCADE,
@@ -144,6 +158,80 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                )
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs,
+        )
+
+
+async def get_latest_document_for_index(owner_id: int, dialog_key: str):
+    async with pool.acquire() as con:
+        return await con.fetchrow(
+            """SELECT id, filename FROM user_documents
+               WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT 1""",
+            owner_id, dialog_key,
+        )
+
+
+async def pending_document_chunks(owner_id: int, document_id: int, model: str):
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT c.chunk_no, c.content FROM document_chunks c
+               JOIN user_documents d ON d.id=c.document_id
+               LEFT JOIN document_vectors v ON v.document_id=c.document_id
+                   AND v.chunk_no=c.chunk_no AND v.model=$3
+               WHERE d.owner_id=$1 AND d.id=$2 AND v.document_id IS NULL
+               ORDER BY c.chunk_no""",
+            owner_id, document_id, model,
+        )
+
+
+async def count_document_vectors(owner_id: int, dialog_key: str, model: str):
+    async with pool.acquire() as con:
+        return await con.fetchval(
+            """SELECT COUNT(*) FROM document_vectors v
+               JOIN user_documents d ON d.id=v.document_id
+               WHERE d.owner_id=$1 AND d.dialog_key=$2 AND v.model=$3""",
+            owner_id, dialog_key, model,
+        )
+
+
+async def save_document_vectors(owner_id: int, document_id: int, model: str, vectors: list):
+    """Persist a batch; safely resumable if interrupted between batches."""
+    if not vectors:
+        return
+    async with pool.acquire() as con:
+        async with con.transaction():
+            exists = await con.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM user_documents WHERE id=$1 AND owner_id=$2)",
+                document_id, owner_id,
+            )
+            if not exists:
+                raise ValueError("Документ не найден или недоступен")
+            await con.executemany(
+                """INSERT INTO document_vectors(document_id, chunk_no, model, embedding)
+                   VALUES ($1,$2,$3,$4::vector)
+                   ON CONFLICT(document_id,chunk_no,model) DO UPDATE
+                   SET embedding=EXCLUDED.embedding""",
+                [(document_id, index, model, "[" + ",".join(format(float(x), ".8g") for x in vec) + "]")
+                 for index, vec in vectors],
+            )
+
+
+async def search_document_vectors(owner_id: int, dialog_key: str, model: str,
+                                  query_vector: list, limit: int = 8):
+    vector_text = "[" + ",".join(format(float(v), ".8g") for v in query_vector) + "]"
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT c.id, c.chunk_no, c.content, d.id AS document_id, d.filename,
+                      (v.embedding <=> $4::vector) AS distance
+               FROM document_vectors v
+               JOIN document_chunks c ON c.document_id=v.document_id AND c.chunk_no=v.chunk_no
+               JOIN user_documents d ON d.id=v.document_id
+               WHERE d.owner_id=$1 AND d.dialog_key=$2 AND v.model=$3
+                 AND d.id IN (
+                   SELECT id FROM user_documents WHERE owner_id=$1 AND dialog_key=$2
+                   ORDER BY id DESC LIMIT 3
+                 )
+               ORDER BY v.embedding <=> $4::vector LIMIT $5""",
+            owner_id, dialog_key, model, vector_text, max(1, min(15, limit)),
         )
 
 
