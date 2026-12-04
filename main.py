@@ -2670,8 +2670,9 @@ INDEX_TASKS = {}
 
 async def run_document_index(message: Message, user_id: int, document_id: int,
                              filename: str) -> None:
-    status = await message.answer(f"🔎 Индексирую «{filename}» локальной моделью…")
+    status = None
     try:
+        status = await message.answer(f"🔎 Индексирую «{filename}» локальной моделью…")
         pending = await storage.pending_document_chunks(
             user_id, document_id, semantic_search.MODEL,
         )
@@ -2703,13 +2704,14 @@ async def run_document_index(message: Message, user_id: int, document_id: int,
         )
     except Exception as exc:
         logger.exception("Document semantic indexing failed")
-        try:
-            await status.edit_text(
-                f"⚠️ Индексация остановлена: {type(exc).__name__}: {str(exc)[:220]}\n"
-                "Уже обработанные части сохранены. Повтори /index для продолжения."
-            )
-        except Exception:
-            logger.exception("Could not report indexing failure")
+        if status is not None:
+            try:
+                await status.edit_text(
+                    f"⚠️ Индексация остановлена: {type(exc).__name__}: {str(exc)[:220]}\n"
+                    "Уже обработанные части сохранены. Повтори /index для продолжения."
+                )
+            except Exception:
+                logger.exception("Could not report indexing failure")
     finally:
         INDEX_TASKS.pop(user_id, None)
 
