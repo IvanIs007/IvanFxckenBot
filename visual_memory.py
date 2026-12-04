@@ -65,7 +65,7 @@ def image_was_recent(history: list[dict], max_user_turns: int = 3) -> bool:
 
 
 def is_image_followup(question: str, history: list[dict],
-                      has_observation: bool) -> bool:
+                      has_observation: bool, allow_implicit: bool = True) -> bool:
     if not has_observation:
         return False
     q = " ".join(question.casefold().split())
@@ -78,7 +78,7 @@ def is_image_followup(question: str, history: list[dict],
     if any(phrase in q for phrase in CORRECTION_REFERENCES):
         return True
     # Short referential followups immediately after image analysis.
-    if len(q) <= 120 and (
+    if allow_implicit and len(q) <= 120 and (
         q.startswith(IMPLICIT_IMAGE_REFERENCES)
         or any(q.startswith(prefix) for prefix in ("а ", "и ", "но "))
     ):
