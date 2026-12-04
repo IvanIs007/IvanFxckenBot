@@ -140,3 +140,42 @@ def unregulated_context(history: list, current_text: str) -> bool:
         if item.get("role") == "user"
     ][-8:]
     return any("нерегламентированн" in item for item in previous_user)
+
+
+EXACT_FRAGMENT = re.compile(
+    r"(?i)\b(?:фрагмент|отрывок|кусок)\s*(?:№|#|номер\s*)?(\d{1,5})\b"
+)
+FOLLOWUP = (
+    "эти занятия", "этих занятий", "эти упражнения", "из них", "по ним",
+    "к какой", "к каким", "какой деятельности", "какому виду",
+    "из найденного", "из предыдущего", "покажи второй", "покажи первый",
+    "раскрой подробнее", "объясни подробнее", "это занятие",
+)
+
+
+def exact_fragment_number(query: str):
+    """Recognize requests to show a numbered source verbatim, not casual citations."""
+    text = query.casefold()
+    if not any(w in text for w in (
+        "покажи", "выведи", "приведи", "целиком", "полностью",
+        "дословно", "оригинал", "текст", "прочитай", "дай",
+    )):
+        return None
+    match = EXACT_FRAGMENT.search(text)
+    return int(match.group(1)) if match else None
+
+
+def is_search_followup(query: str) -> bool:
+    text = query.casefold()
+    return any(s in text for s in FOLLOWUP)
+
+
+def is_structured_week_request(query: str) -> bool:
+    """Only extraction of an actual week should trigger table-only handling."""
+    text = query.casefold()
+    if any(s in text for s in (
+        "относят", "относится", "относятся", "какой деятельности", "какому виду",
+        "эти занятия", "данные занятия", "объясни", "сравни", "проанализир",
+    )):
+        return False
+    return is_week_followup(query)
