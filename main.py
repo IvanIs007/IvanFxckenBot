@@ -3480,10 +3480,7 @@ async def forget_last_image_command(message: Message) -> None:
     await storage.clear_visual_observation(uid, key)
     # Remove visual content from model context too, including prior descriptions.
     old_history = dialogs[uid][key]
-    dialogs[uid][key] = [
-        item for item in old_history
-        if not str(item.get("content", "")).startswith("[Изображение]")
-    ]
+    dialogs[uid][key] = visual_memory.strip_visual_exchanges(old_history)
     await message.answer(
         "🧹 Наблюдения последнего изображения удалены из визуальной памяти "
         "этого диалога. Другие документы не затронуты."
