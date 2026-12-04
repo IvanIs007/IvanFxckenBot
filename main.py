@@ -9,6 +9,7 @@ from typing import Dict, List
 
 import httpx
 import developer_agent
+import attachments
 import telegram_format
 import storage
 from aiogram import Bot, Dispatcher, F, Router
@@ -44,6 +45,7 @@ LOCAL_BALANCED = (os.getenv("LOCAL_BALANCED") or "qwen3:4b").strip()
 LOCAL_STRONG = (os.getenv("LOCAL_STRONG") or "qwen3:8b").strip()
 LOCAL_FALLBACK_MODEL = (os.getenv("LOCAL_FALLBACK_MODEL") or "openrouter/free").strip()
 LOCAL_TIMEOUT = int(os.getenv("LOCAL_TIMEOUT", "240"))
+VISION_MODEL = (os.getenv("VISION_MODEL") or "qwen3-vl:4b").strip()
 WEBHOOK_BASE_URL = os.getenv("WEBHOOK_BASE_URL", "").rstrip("/")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
@@ -1527,7 +1529,7 @@ async def start_handler(message: Message) -> None:
         f"Активный диалог: {active_dialog[user_id]}\n"
         f"Модель: {model_title(selected_model[user_id])}\n"
         "Для смены модели используй «🧠 Модель».\n"
-        "Пиши сообщение обычным текстом или отправляй голосовое.",
+        "Пиши текст, отправляй фото, документ или голосовое.",
         reply_markup=main_keyboard(user_id),
     )
 
@@ -1556,6 +1558,9 @@ async def help_handler(message: Message) -> None:
         "/key — ввести ключ доступа\n"
         "/admin — админ-панель владельца\n"
         "/help — эта справка\n\n"
+        "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\\n"
+        "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\\n"
+        "Сканированные PDF без текстового слоя пока требуют OCR.\\n\\n"
         "Кнопки под сообщением дублируют основные действия."
     )
 
@@ -2487,6 +2492,86 @@ async def image_mode_handler(message: Message, command: CommandObject | None = N
     await start_image_mode(message, user_id)
 
 
+
+async def download_attachment(file_id: str, size: int | None) -> bytes:
+    if size is not None and size > attachments.MAX_FILE_BYTES:
+        raise ValueError("Максимальный размер файла: 12 МБ.")
+    file = await bot.download(file_id)
+    if file is None:
+        raise RuntimeError("Telegram не вернул содержимое файла.")
+    data = file.getvalue()
+    if len(data) > attachments.MAX_FILE_BYTES:
+        raise ValueError("Максимальный размер файла: 12 МБ.")
+    return data
+
+
+@router.message(F.photo)
+async def photo_read_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    status = await message.answer("🔍 Анализирую изображение локально…")
+    try:
+        photo = message.photo[-1]
+        data = await download_attachment(photo.file_id, photo.file_size)
+        caption = (message.caption or "").strip()
+        description = await attachments.describe_image(
+            data, caption or "Подробно опиши фотографию, распознай текст и важные детали.",
+            OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
+        )
+        await status.delete()
+        await process_prompt(
+            message, user_id,
+            f"[Пользователь прислал изображение. Результат локального анализа "
+            f"{VISION_MODEL}:\\n{description}]\\n"
+            f"Запрос пользователя: {caption or 'Расскажи, что изображено.'}",
+        )
+    except Exception as exc:
+        logger.exception("Photo analysis failed")
+        await status.edit_text(f"Не удалось прочитать фотографию: {exc}")
+
+
+@router.message(F.document)
+async def document_read_handler(message: Message) -> None:
+    user_id = message.from_user.id if message.from_user else None
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    doc = message.document
+    filename = doc.file_name or "file"
+    suffix = os.path.splitext(filename)[1].casefold()
+    image_suffixes = {".png", ".jpg", ".jpeg", ".webp"}
+    text_suffixes = {".pdf", ".docx", ".txt", ".md", ".csv", ".json", ".log", ".py"}
+    if suffix not in image_suffixes | text_suffixes:
+        await message.answer("Поддерживаются JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG и PY.")
+        return
+    status = await message.answer("📄 Читаю вложение…")
+    try:
+        data = await download_attachment(doc.file_id, doc.file_size)
+        caption = (message.caption or "").strip()
+        if suffix in image_suffixes:
+            extracted = await attachments.describe_image(
+                data, caption or "Опиши изображение и распознай текст.",
+                OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
+            )
+            source = f"Локальный анализ изображения {VISION_MODEL}"
+        else:
+            extracted = attachments.extract_document(filename, data)
+            source = "Извлечённый текст документа"
+        await status.delete()
+        await process_prompt(
+            message, user_id,
+            f"[Файл: {filename}. {source}:\\n{extracted}]\\n"
+            f"Запрос пользователя: {caption or 'Кратко опиши содержание файла.'}\\n"
+            "Используй только доступное содержимое файла. "
+            "Если текст обрезан или часть документа не прочитана, укажи это.",
+        )
+    except Exception as exc:
+        logger.exception("Document analysis failed")
+        await status.edit_text(f"Не удалось прочитать файл: {exc}")
+
+
 @router.message(F.voice)
 async def voice_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -2673,8 +2758,8 @@ async def unsupported_handler(message: Message) -> None:
     if not is_allowed(user_id):
         return
     await message.answer(
-        "Сейчас поддерживаются текстовые, голосовые сообщения и генерация изображений. "
-        "Файлы и постоянную память добавим следующим этапом."
+        "Поддерживаются текст, голосовые, фотографии и документы: "
+        "PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY, JPG, PNG и WEBP."
     )
 
 
