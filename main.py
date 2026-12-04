@@ -11,6 +11,7 @@ import httpx
 import developer_agent
 import attachments
 import document_memory
+import semantic_search
 import telegram_format
 import storage
 from aiogram import Bot, Dispatcher, F, Router
@@ -1377,7 +1378,25 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     await send_long(message, answer)
                     return
             if rows:
-                chosen = document_memory.choose_chunks(text, rows, limit=3)
+                semantic_rows = []
+                try:
+                    indexed = await storage.count_document_vectors(
+                        user_id, name, semantic_search.MODEL
+                    )
+                    if indexed:
+                        query_vector = (await asyncio.wait_for(
+                            semantic_search.embed_texts([text], OLLAMA_URL, timeout=40),
+                            timeout=45,
+                        ))[0]
+                        semantic_rows = await storage.search_document_vectors(
+                            user_id, name, semantic_search.MODEL, query_vector, limit=10,
+                        )
+                except Exception:
+                    logger.exception("Semantic search unavailable; using lexical fallback")
+                if semantic_rows:
+                    chosen = semantic_search.hybrid_rank(text, rows, semantic_rows, limit=3)
+                else:
+                    chosen = document_memory.choose_chunks(text, rows, limit=3)
                 document_context = "\n\n".join(
                     f"[Документ: {row['filename']}; фрагмент {row['chunk_no'] + 1}]\n"
                     f"{row['content'][:1600]}" for row in chosen
@@ -1433,7 +1452,10 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     if not rp_cfg:
         history[:] = history[-MAX_HISTORY_MESSAGES:]
 
-    await status.delete()
+    try:
+        await status.delete()
+    except Exception:
+        logger.warning("Could not remove thinking status; delivering answer anyway")
     await send_long(message, answer)
 
 
@@ -2639,6 +2661,79 @@ async def photo_read_handler(message: Message) -> None:
     except Exception as exc:
         logger.exception("Photo analysis failed")
         await status.edit_text(f"Не удалось прочитать фотографию: {exc}")
+
+
+# Indexing runs separately from polling so large documents do not block
+# commands from other users. A failed/restarted job can be resumed with /index.
+INDEX_TASKS = {}
+
+
+async def run_document_index(message: Message, user_id: int, document_id: int,
+                             filename: str) -> None:
+    status = await message.answer(f"🔎 Индексирую «{filename}» локальной моделью…")
+    try:
+        pending = await storage.pending_document_chunks(
+            user_id, document_id, semantic_search.MODEL,
+        )
+        total = len(pending)
+        if total == 0:
+            await status.edit_text("✅ Документ уже проиндексирован. Семантический поиск доступен.")
+            return
+        done = 0
+        for offset in range(0, total, semantic_search.BATCH_SIZE):
+            batch = pending[offset:offset + semantic_search.BATCH_SIZE]
+            vectors = await semantic_search.embed_texts(
+                [item["content"] for item in batch], OLLAMA_URL, timeout=120
+            )
+            await storage.save_document_vectors(
+                user_id, document_id, semantic_search.MODEL,
+                [(item["chunk_no"], vector) for item, vector in zip(batch, vectors)],
+            )
+            done += len(batch)
+            if done % (semantic_search.BATCH_SIZE * 8) == 0:
+                try:
+                    await status.edit_text(
+                        f"🔎 Индексация {filename}: {done}/{total} новых фрагментов."
+                    )
+                except Exception:
+                    logger.warning("Could not update indexing progress")
+        await status.edit_text(
+            f"✅ Семантический индекс создан: {filename}. "
+            f"Добавлено фрагментов: {done}. Теперь можно искать по смыслу."
+        )
+    except Exception as exc:
+        logger.exception("Document semantic indexing failed")
+        try:
+            await status.edit_text(
+                f"⚠️ Индексация остановлена: {type(exc).__name__}: {str(exc)[:220]}\n"
+                "Уже обработанные части сохранены. Повтори /index для продолжения."
+            )
+        except Exception:
+            logger.exception("Could not report indexing failure")
+    finally:
+        INDEX_TASKS.pop(user_id, None)
+
+
+@router.message(Command("index"))
+async def index_document_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    if uid in INDEX_TASKS:
+        await message.answer("Индексация уже идёт. Повторный запуск не требуется.")
+        return
+    doc = await storage.get_latest_document_for_index(uid, active_dialog[uid])
+    if not doc:
+        await message.answer("Сначала загрузи DOCX или PDF в этот диалог.")
+        return
+    INDEX_TASKS[uid] = asyncio.create_task(
+        run_document_index(message, uid, doc["id"], doc["filename"])
+    )
+    INDEX_TASKS[uid].add_done_callback(
+        lambda task: logger.error("Index task exception: %s", task.exception())
+        if not task.cancelled() and task.exception() else None
+    )
 
 
 @router.message(Command("files"))
