@@ -3093,67 +3093,76 @@ async def download_attachment(file_id: str, size: int | None) -> bytes:
     return data
 
 
+async def reason_about_visual_observation(
+    observation: str, question: str, original_question: str = "",
+    refinements: list[str] | None = None,
+) -> str:
+    """Reason over independent visual evidence, not the last AI conclusion."""
+    prompt = visual_memory.reasoning_request(
+        observation, question, original_question, refinements,
+    )
+    result = await asyncio.wait_for(
+        ask_ai(
+            [{"role": "user", "content": prompt}],
+            "local/balanced",
+            system_prompt=visual_memory.REASONING_SYSTEM,
+            max_tokens=850,
+            allow_cloud_fallback=False,
+        ),
+        timeout=max(30, min(LOCAL_TIMEOUT, 180)),
+    )
+    if not result or not result.strip():
+        raise RuntimeError("Текстовая модель вернула пустой ответ.")
+    return result.strip()
+
+
 async def respond_to_image(message: Message, user_id: int,
                            data: bytes, caption: str = "") -> None:
-    """Vision replies bypass document RAG, workspace edits and text model routing."""
-    question = caption.strip() or (
-        "Опиши, что изображено на этой фотографии. Если это скриншот, "
-        "прочитай видимый текст и объясни, что показано. "
-        "Не придумывай детали, которых не видно."
-    )
+    """Observe the image before answering, keeping evidence per dialog."""
+    question = (caption or "").strip()
+    observation_question = visual_memory.observation_focus(question)
     status = await message.answer("🔍 Анализирую изображение локально…")
     try:
         logger.info(
-            "Vision request model=%s bytes=%s captioned=%s prompt_chars=%s",
-            VISION_MODEL, len(data), bool(caption.strip()), len(question),
+            "Vision request model=%s bytes=%s captioned=%s",
+            VISION_MODEL, len(data), bool(question),
         )
-        vision_answer = await attachments.describe_image(
-            data, question, OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
+        observation = await attachments.describe_image(
+            data, observation_question, OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
         )
-        logger.info(
-            "Vision recognition complete model=%s result_chars=%s",
-            VISION_MODEL, len(vision_answer),
-        )
-        answer = vision_answer
-        if caption.strip():
-            # A visual model reads the screenshot; a text model can then
-            # perform arithmetic or answer the specific question. Never pass
-            # image data to text inference, and never query document memory.
-            try:
-                composed = await asyncio.wait_for(
-                    ask_ai(
-                        [{"role": "user", "content": (
-                            "Вопрос пользователя к изображению:\n"
-                            + question[:1200]
-                            + "\n\nНаблюдения визуальной модели:\n"
-                            + vision_answer[:5500]
-                            + "\n\nОтветь на вопрос по этим наблюдениям. "
-                              "Если нужен расчёт, выполни его точно и кратко. "
-                              "Не утверждай, что видел детали, отсутствующие "
-                              "в наблюдениях. Если данных недостаточно, "
-                              "сообщи об этом. Верни только ответ."
-                        )}],
-                        "local/balanced",
-                        system_prompt=(
-                            "Ты анализируешь текст, прочитанный с изображения. "
-                            "Используй только переданные наблюдения и вопрос. "
-                            "Не обращайся к документам и истории переписки. "
-                            "Не выдумывай числа. Отвечай по-русски."
-                        ),
-                        max_tokens=500,
-                        allow_cloud_fallback=False,
-                    ),
-                    timeout=max(30, min(LOCAL_TIMEOUT, 180)),
-                )
-                if composed.strip():
-                    answer = composed.strip()
-            except Exception:
-                # The vision result is still useful if the second model fails.
-                logger.exception("Vision text reasoning failed; using vision answer")
+        if not observation.strip():
+            raise RuntimeError("Визуальная модель не выделила наблюдений.")
         key = active_dialog[user_id]
+        # Persist only extracted facts, not raw image bytes or inferred answers.
+        # If storage fails, still deliver the result of this request.
+        try:
+            await storage.save_visual_observation(
+                user_id, key, observation, question,
+            )
+        except Exception:
+            logger.exception("Could not save visual observation")
+        logger.info(
+            "Visual observation ready model=%s chars=%s",
+            VISION_MODEL, len(observation),
+        )
+        answer = observation
+        if question:
+            try:
+                answer = await reason_about_visual_observation(
+                    observation, question, original_question=question,
+                )
+            except Exception:
+                logger.exception("Visual reasoning failed; using observation")
+                answer = (
+                    "Не удалось сформировать точный ответ на вопрос, "
+                    "но на изображении удалось распознать следующее:\n\n"
+                    + observation
+                )
         history = dialogs[user_id][key]
         history.extend([
-            {"role": "user", "content": f"[Изображение] {question}"},
+            {"role": "user", "content": (
+                "[Изображение] " + (question or "Без подписи")
+            )},
             {"role": "assistant", "content": answer},
         ])
         history[:] = history[-MAX_HISTORY_MESSAGES:]
@@ -3167,12 +3176,10 @@ async def respond_to_image(message: Message, user_id: int,
         try:
             await status.edit_text(
                 f"⚠️ Не удалось распознать изображение: {str(exc)[:280]}\n"
-                "Проверь установленную vision-модель в Ollama. "
                 "Документная память к этому запросу не применялась."
             )
         except Exception:
             logger.exception("Could not report photo analysis failure")
-
 
 @router.message(F.photo)
 async def photo_read_handler(message: Message) -> None:
