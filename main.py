@@ -3178,6 +3178,20 @@ async def workstart_command(message: Message) -> None:
     )
 
 
+@router.message(Command("workreset"))
+async def workreset_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    await storage.clear_workspace(uid, active_dialog[uid])
+    await message.answer(
+        "Рабочий список и история его редакций сброшены. "
+        "Сами документы в PostgreSQL не удалены. "
+        "Новый список создаётся после поиска или через /workstart."
+    )
+
+
 @router.message(Command("work"))
 async def work_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
