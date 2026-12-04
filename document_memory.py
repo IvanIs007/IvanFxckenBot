@@ -313,3 +313,52 @@ def requested_document_part(query: str) -> int | None:
 def filename_matches_part(filename: str, part: int) -> bool:
     value = filename.casefold()
     return bool(re.search(r"(?:_|-)" + str(part) + r"(?:_|-)(?:chast|part)\b", value))
+
+
+def wants_activity_skills(query: str) -> bool:
+    text = query.casefold()
+    return (
+        "навык" in text or "умени" in text or "развива" in text
+        or "чему они уч" in text
+    ) and ("они" in text or "эти" in text or "занят" in text)
+
+
+def activity_goal_excerpts(sections: list, topic: str, prior_answer: str,
+                           limit: int = 9) -> list:
+    """Quote objectives from the relevant activity table, never other weeks.
+
+    Requires names explicitly present in previous assistant answer. If no
+    unambiguous heading or title exists, return empty rather than guessing.
+    """
+    allowed = {key for _, key in _quoted_titles(prior_answer)}
+    if not allowed:
+        return []
+    chosen = relevant_sections(sections, topic)
+    results = []
+    seen = set()
+    for section in chosen:
+        for column in str(section["content"]).split("\n\n"):
+            header, sep, body = column.partition("\n")
+            if not sep or not header.strip():
+                continue
+            marks = list(re.finditer(r"«([^»\n]{4,115})»", body))
+            for i, match in enumerate(marks):
+                title = " ".join(match.group(1).split())
+                key = _normalize_activity(title)
+                if key not in allowed or (section["heading"], header, key) in seen:
+                    continue
+                seen.add((section["heading"], header, key))
+                next_mark = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+                snippet = body[match.start():min(next_mark, match.start() + 430)].strip()
+                # Prefer short evidence; do not extend into unrelated activity goals.
+                if "\n*" in snippet:
+                    snippet = snippet.split("\n*", 1)[0].strip()
+                results.append({
+                    "heading": section["heading"],
+                    "category": header.strip(),
+                    "title": title,
+                    "excerpt": snippet,
+                })
+                if len(results) >= limit:
+                    return results
+    return results
