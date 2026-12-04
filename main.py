@@ -1326,6 +1326,49 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             await send_long(message, response)
             return
 
+    # Source-grounded classification: read original activity table headings.
+    # A retrieved fragment alone does not establish whether an activity belongs
+    # to "Общение", "Игровая деятельность", etc.
+    if not rp_cfg and document_memory.wants_activity_categories(text):
+        try:
+            state = await storage.load_search_state(user_id, name)
+            if state:
+                source_rows = await storage.load_search_state_chunks(user_id, name)
+                sections = await storage.load_document_sections(
+                    user_id, name, document_id=state["document_id"],
+                )
+                if sections and source_rows:
+                    found = document_memory.classify_activity_titles(source_rows, sections)
+                    filename = source_rows[0]["filename"]
+                    if found:
+                        response = (
+                            f"📚 Классификация по исходным колонкам таблицы "
+                            f"«Нерегламентированная деятельность»\n"
+                            f"Документ: {filename}\n\n"
+                            + "\n\n".join(
+                                f"• «{item['title']}» — {item['category']}\n"
+                                f"  {item['week']}" for item in found
+                            )
+                            + "\n\nЭто только названия, которые удалось точно "
+                              "сопоставить с исходной таблицей. Остальные занятия "
+                              "не считаются автоматически регламентированными."
+                        )
+                    else:
+                        response = (
+                            "По сохранённым фрагментам не удалось точно сопоставить "
+                            "названия занятий с колонками таблицы "
+                            "«Нерегламентированная деятельность» в "
+                            f"{filename}. Это НЕ означает, что занятия "
+                            "относятся к регламентированной деятельности. "
+                            "Укажи название занятия либо неделю для точной проверки."
+                        )
+                    history.append({"role": "assistant", "content": response[:1000]})
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, response)
+                    return
+        except Exception:
+            logger.exception("Source activity classification failed")
+
     # Resolve follow-ups such as "теперь за первую неделю декабря" against the
     # last user-specified activity. Never fabricate missing weeks.
     if (not rp_cfg and document_memory.unregulated_context(history, text)
