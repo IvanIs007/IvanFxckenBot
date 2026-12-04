@@ -153,8 +153,12 @@ def apply(workspace: dict, query: str) -> dict | None:
 
 def is_goal_question(text: str) -> bool:
     t = text.casefold()
-    return any(s in t for s in ("какие цели", "какова цель", "какие навыки",
-                              "какие умения", "что развивают", "чему учат"))
+    if not any(s in t for s in ("какие цели", "какова цель", "какие навыки",
+                               "какие умения", "что развивают", "чему учат")):
+        return False
+    # A new question about a different subject should use ordinary RAG.
+    return any(s in t for s in ("этих занят", "эти занят", "они", "их ",
+                              "у них", "у этих", "те занятия", "эти игры")) or len(t) < 38
 
 
 def is_rubric_question(text: str) -> bool:
