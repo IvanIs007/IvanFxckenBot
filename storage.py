@@ -246,6 +246,24 @@ async def load_visual_observation(owner_id: int, dialog_key: str):
         )
 
 
+async def rename_visual_observation(owner_id: int, old_key: str,
+                                    new_key: str) -> None:
+    if pool is None or old_key == new_key:
+        return
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute(
+                """DELETE FROM visual_observations
+                   WHERE owner_id=$1 AND dialog_key=$2""",
+                owner_id, new_key,
+            )
+            await con.execute(
+                """UPDATE visual_observations SET dialog_key=$3
+                   WHERE owner_id=$1 AND dialog_key=$2""",
+                owner_id, old_key, new_key,
+            )
+
+
 async def clear_visual_observation(owner_id: int, dialog_key: str) -> None:
     if pool is None:
         return
