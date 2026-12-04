@@ -5,6 +5,8 @@ import base64
 import io
 from pathlib import Path
 
+from PIL import Image, ImageOps, UnidentifiedImageError
+
 import httpx
 from docx import Document
 from pypdf import PdfReader
@@ -61,22 +63,47 @@ def extract_document(filename: str, data: bytes) -> str:
     return content
 
 
+def prepare_vision_image(data: bytes, max_side: int = 1600) -> bytes:
+    """Validate/normalize a Telegram image to a bounded RGB JPEG for Ollama."""
+    if not data:
+        raise ValueError("Telegram вернул пустое изображение.")
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("Изображение слишком большое (максимум 20 МБ).")
+    try:
+        with Image.open(io.BytesIO(data)) as original:
+            if original.width * original.height > 100_000_000:
+                raise ValueError("Слишком большое разрешение изображения.")
+            image = ImageOps.exif_transpose(original)
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, "white")
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=88, optimize=True)
+            return output.getvalue()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Файл не является читаемым изображением: {exc}") from exc
+
+
 async def describe_image(data: bytes, question: str, ollama_url: str,
                          model: str = VISION_MODEL, timeout: int = 240) -> str:
     """Use a local Ollama vision model; do not send image bytes to cloud APIs."""
-    if len(data) > MAX_FILE_BYTES:
-        raise ValueError("Изображение слишком большое (максимум 12 МБ).")
+    normalized = prepare_vision_image(data)
     prompt = (question or "Подробно опиши изображение и перепиши видимый текст. "
               "Если что-то неразборчиво, прямо скажи об этом.")
     payload = {
         "model": model,
         "stream": False,
         "messages": [{"role": "user", "content": prompt,
-                      "images": [base64.b64encode(data).decode("ascii")]}],
+                      "images": [base64.b64encode(normalized).decode("ascii")]}],
         "options": {"num_predict": 1100, "num_ctx": 4096},
         "keep_alive": "5m",
     }
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=12.0)) as client:
         response = await client.post(f"{ollama_url}/api/chat", json=payload)
     if response.status_code >= 400:
         if response.status_code == 404:
