@@ -1304,10 +1304,10 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         try:
             rows = await storage.search_document_chunks(user_id, name)
             if rows:
-                chosen = document_memory.choose_chunks(text, rows, limit=4)
+                chosen = document_memory.choose_chunks(text, rows, limit=3)
                 document_context = "\n\n".join(
                     f"[Документ: {row['filename']}; фрагмент {row['chunk_no'] + 1}]\n"
-                    f"{row['content']}" for row in chosen
+                    f"{row['content'][:1600]}" for row in chosen
                 )
         except Exception:
             logger.exception("Document retrieval failed")
