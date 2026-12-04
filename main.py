@@ -1366,8 +1366,21 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     history[:] = history[-MAX_HISTORY_MESSAGES:]
                     await send_long(message, response)
                     return
+            await send_long(
+                message,
+                "Для классификации занятий не найдено сохранённой таблицы "
+                "«Нерегламентированная деятельность» из того же документа. "
+                "Без подтверждения источником нельзя утверждать, "
+                "что эти занятия относятся к регламентированной деятельности.",
+            )
+            return
         except Exception:
             logger.exception("Source activity classification failed")
+            await message.answer(
+                "Не удалось проверить рубрики исходной таблицы. "
+                "Категория занятий пока не подтверждена."
+            )
+            return
 
     # Resolve follow-ups such as "теперь за первую неделю декабря" against the
     # last user-specified activity. Never fabricate missing weeks.
