@@ -323,6 +323,24 @@ async def undo_workspace(owner_id: int, dialog_key: str):
             return json.loads(previous["payload"]) if isinstance(previous["payload"], str) else previous["payload"]
 
 
+async def list_workspace_versions(owner_id: int, dialog_key: str, limit: int = 12):
+    """Show bounded edit history for one user and dialog, without source contents."""
+    if pool is None:
+        return []
+    async with pool.acquire() as con:
+        return await con.fetch(
+            """SELECT v.version, v.operation, v.created_at
+               FROM document_workspace_versions v
+               JOIN document_workspaces w
+                 ON w.owner_id=v.owner_id AND w.dialog_key=v.dialog_key
+               JOIN user_documents d ON d.id=w.document_id
+               WHERE v.owner_id=$1 AND v.dialog_key=$2
+                 AND d.owner_id=$1 AND d.dialog_key=$2
+               ORDER BY v.version DESC LIMIT $3""",
+            owner_id, dialog_key, max(1, min(20, limit)),
+        )
+
+
 async def clear_workspace(owner_id: int, dialog_key: str):
     if pool is None:
         return
