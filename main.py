@@ -1471,6 +1471,33 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
             rows = await storage.search_document_chunks(
                 user_id, name, document_id=locked_doc_id,
             )
+            if previous and document_memory.wants_activity_skills(text):
+                sections = await storage.load_document_sections(
+                    user_id, name, document_id=locked_doc_id,
+                )
+                prior_answer = next(
+                    (item["content"] for item in reversed(history[:-1])
+                     if item.get("role") == "assistant"), ""
+                )
+                if sections:
+                    goals = document_memory.activity_goal_excerpts(
+                        sections, previous["last_query"], prior_answer,
+                    )
+                    if goals:
+                        document_context = "\n\n".join(
+                            f"[Документ: {rows[0]['filename'] if rows else 'неизвестно'}; "
+                            f"тема: {goal['heading']}; рубрика: {goal['category']}; "
+                            f"занятие: {goal['title']}]\n{goal['excerpt']}"
+                            for goal in goals
+                        )
+                    else:
+                        await send_long(
+                            message,
+                            "Не удалось связать перечисленные занятия с целями "
+                            "в исходной таблице нужной недели. "
+                            "Укажи название конкретного занятия для точной проверки.",
+                        )
+                        return
             if rows and document_memory.is_outline_request(text) and not followup:
                 # Full-document outline: do not ask an LLM to infer headings from
                 # three arbitrary chunks. Prefer the latest uploaded document.
@@ -1487,7 +1514,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     history[:] = history[-MAX_HISTORY_MESSAGES:]
                     await send_long(message, answer)
                     return
-            if rows:
+            if rows and not document_context:
                 search_text = text
                 reference_rows = []
                 if previous:
