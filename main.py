@@ -11,6 +11,7 @@ import httpx
 import developer_agent
 import attachments
 import document_memory
+import response_edit
 import semantic_search
 import telegram_format
 import storage
@@ -1271,6 +1272,73 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
 
     model_id = selected_model[user_id]
     rp_cfg = roleplay_config(model_id)
+
+    # Editing the previous answer is not a request to search uploaded files.
+    # Preserve the source list; never let unrelated PDF/DOCX chunks replace it.
+    if not rp_cfg and not document_memory.wants_activity_categories(text):
+        intent = response_edit.edit_intent(text)
+        if intent:
+            prior_history = history[:-1]
+            transformed = response_edit.edit_goal_response(prior_history, text)
+            if transformed is not None:
+                history.append({"role": "assistant", "content": transformed})
+                history[:] = history[-MAX_HISTORY_MESSAGES:]
+                await send_long(message, transformed)
+                return
+            # For less regular text, edit the actual previous answer in place
+            # with a strictly isolated context instead of running a new RAG query.
+            prior_response = next(
+                (str(item.get("content", "")) for item in reversed(prior_history)
+                 if item.get("role") == "assistant"), ""
+            )
+            if not prior_response:
+                await message.answer(
+                    "В диалоге нет предыдущего ответа для редактирования."
+                )
+                return
+            if len(prior_response) > 8000:
+                await message.answer(
+                    "Предыдущий ответ слишком длинный для безопасной свободной "
+                    "правки локальной моделью. Раздели его на части или "
+                    "используй «оставь только рубрику и цель»."
+                )
+                return
+            status = await message.answer("✍️ Редактирую предыдущий ответ…")
+            try:
+                edited = await asyncio.wait_for(
+                    ask_ai(
+                        [{"role": "user", "content": (
+                            "Тебе нужно ТОЛЬКО отредактировать приведённый текст "
+                            "по запросу пользователя. НЕ ищи новые документы, "
+                            "НЕ добавляй вымышленные сведения, НЕ меняй файл, "
+                            "неделю, рубрики или цели. Сохрани все элементы, "
+                            "кроме явно удаляемых. Верни только итоговый текст.\n\n"
+                            "ИСХОДНЫЙ ТЕКСТ:\n" + prior_response
+                            + "\n\nЗАПРОС НА ПРАВКУ:\n" + text
+                        )}],
+                        model_id,
+                        system_prompt="Ты редактор предоставленного текста. Не отвечай как поисковик.",
+                        max_tokens=min(MAX_OUTPUT_TOKENS, 1800),
+                        allow_cloud_fallback=False,
+                    ),
+                    timeout=150,
+                )
+                history.append({"role": "assistant", "content": edited})
+                history[:] = history[-MAX_HISTORY_MESSAGES:]
+                try:
+                    await status.delete()
+                except Exception:
+                    logger.warning("Could not remove edit status")
+                await send_long(message, edited)
+            except Exception:
+                logger.exception("Answer editing failed")
+                try:
+                    await status.edit_text(
+                        "Не удалось отредактировать ответ. Исходный текст сохранён."
+                    )
+                except Exception:
+                    logger.exception("Cannot notify about editing failure")
+            return
 
     if rp_cfg:
         await summarize_roleplay_memory(user_id, name, rp_cfg)
