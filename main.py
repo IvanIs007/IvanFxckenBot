@@ -2798,6 +2798,34 @@ async def index_document_command(message: Message) -> None:
     )
 
 
+@router.message(Command("fragment"))
+async def fragment_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("Использование: /fragment 27 — показать фрагмент 27 полностью.")
+        return
+    number = int(parts[1].strip())
+    state = await storage.load_search_state(uid, active_dialog[uid])
+    document_id = state["document_id"] if state else None
+    row = await storage.get_document_chunk(
+        uid, active_dialog[uid], number, document_id,
+    )
+    if not row:
+        await message.answer(
+            f"Фрагмент {number} не найден в выбранном документе."
+        )
+        return
+    await send_long(
+        message,
+        f"📄 {row['filename']} · документ #{row['document_id']}, "
+        f"фрагмент {number}:\n\n{row['content']}",
+    )
+
+
 @router.message(Command("files"))
 async def files_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
