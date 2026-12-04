@@ -102,6 +102,9 @@ def make_workspace(document_id: int, filename: str, topic: str, answer: str,
 def instruction(query: str) -> tuple[str, list[str] | None] | None:
     """Resolve common edit instructions without consulting model history."""
     t = query.casefold().replace("ё", "е")
+    # Fresh document searches must never be treated as edits of an old list.
+    if re.match(r"^\s*(?:найди|отыщи|поищи|разыщи|найдите)\b", t):
+        return None
     edit_verb = any(x in t for x in (
         "остав", "убер", "удал", "покаж", "вывед", "добав", "верни",
         "скрой", "только", "показыв", "без ", "сделай",
