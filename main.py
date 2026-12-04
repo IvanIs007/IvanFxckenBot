@@ -1338,7 +1338,15 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     user_id, name, document_id=state["document_id"],
                 )
                 if sections and source_rows:
-                    found = document_memory.classify_activity_titles(source_rows, sections)
+                    original_query = state["last_query"]
+                    previous_answer = next(
+                        (item["content"] for item in reversed(history[:-1])
+                         if item.get("role") == "assistant"), ""
+                    )
+                    found = document_memory.classify_activity_titles(
+                        source_rows, sections,
+                        topic=original_query, answer_text=previous_answer,
+                    )
                     filename = source_rows[0]["filename"]
                     if found:
                         response = (
@@ -1355,14 +1363,14 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                         )
                     else:
                         response = (
-                            "По сохранённым фрагментам не удалось точно сопоставить "
-                            "названия занятий с колонками таблицы "
+                            "Не удалось подтвердить точную рубрику для перечисленных "
+                            "занятий в соответствующей неделе таблицы "
                             "«Нерегламентированная деятельность» в "
                             f"{filename}. Это НЕ означает, что занятия "
                             "относятся к регламентированной деятельности. "
-                            "Укажи название занятия либо неделю для точной проверки."
+                            "Укажи название конкретного занятия или неделю для точной проверки."
                         )
-                    history.append({"role": "assistant", "content": response[:1000]})
+                    history.append({"role": "assistant", "content": response[:3500]})
                     history[:] = history[-MAX_HISTORY_MESSAGES:]
                     await send_long(message, response)
                     return
