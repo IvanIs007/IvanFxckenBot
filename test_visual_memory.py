@@ -74,6 +74,32 @@ class VisualContextTests(unittest.TestCase):
             allow_implicit=False,
         ))
 
+    def test_image_turn_marker_keeps_followups_but_not_unrelated_topic(self):
+        image_thread = self.history + [
+            {"role": "user", "content": "[Уточнение изображения] Не про оплату"},
+            {"role": "assistant", "content": "Исправленный ответ"},
+        ]
+        self.assertTrue(vm.is_image_followup("А почему?", image_thread, True))
+        unrelated = image_thread + [
+            {"role": "user", "content": "Найди главу из методички"},
+            {"role": "assistant", "content": "Найдена глава"},
+        ]
+        self.assertFalse(vm.is_image_followup("А почему?", unrelated, True))
+        self.assertTrue(vm.is_image_followup("На фото что было?", unrelated, True))
+
+    def test_forget_image_exchanges_keeps_normal_chat(self):
+        turns = self.history + [
+            {"role": "user", "content": "[Уточнение изображения] Уточни число"},
+            {"role": "assistant", "content": "Исправленный ответ"},
+            {"role": "user", "content": "Как дела?"},
+            {"role": "assistant", "content": "Обычный ответ"},
+        ]
+        cleaned = vm.strip_visual_exchanges(turns)
+        self.assertEqual(cleaned, [
+            {"role": "user", "content": "Как дела?"},
+            {"role": "assistant", "content": "Обычный ответ"},
+        ])
+
     def test_old_image_not_implicit_context(self):
         old = self.history + [
             {"role": "user", "content": "Вопрос о другом"},
