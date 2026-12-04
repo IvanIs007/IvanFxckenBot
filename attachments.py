@@ -89,30 +89,86 @@ def prepare_vision_image(data: bytes, max_side: int = 1600) -> bytes:
         raise ValueError(f"Файл не является читаемым изображением: {exc}") from exc
 
 
+def _vision_content(payload: dict, endpoint: str) -> str:
+    """Extract the final answer only; never expose the model's thinking trace."""
+    if endpoint == "chat":
+        content = (payload.get("message") or {}).get("content") or ""
+    else:
+        content = payload.get("response") or ""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(
+            part.get("text", "").strip()
+            for part in content if isinstance(part, dict)
+            and part.get("type") == "text"
+        ).strip()
+    return ""
+
+
 async def describe_image(data: bytes, question: str, ollama_url: str,
                          model: str = VISION_MODEL, timeout: int = 240) -> str:
-    """Use a local Ollama vision model; do not send image bytes to cloud APIs."""
+    """Local vision with bounded no-thinking retry and /api/generate fallback.
+
+    All attempts receive the same validated image. No external API is called.
+    """
     normalized = prepare_vision_image(data)
-    prompt = (question or "Подробно опиши изображение и перепиши видимый текст. "
-              "Если что-то неразборчиво, прямо скажи об этом.")
-    payload = {
-        "model": model,
-        "stream": False,
-        "messages": [{"role": "user", "content": prompt,
-                      "images": [base64.b64encode(normalized).decode("ascii")]}],
-        "options": {"num_predict": 1100, "num_ctx": 4096},
-        "keep_alive": "5m",
-    }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=12.0)) as client:
-        response = await client.post(f"{ollama_url}/api/chat", json=payload)
-    if response.status_code >= 400:
-        if response.status_code == 404:
-            raise RuntimeError(f"Модель {model} не установлена в Ollama.")
-        raise RuntimeError(f"Ollama вернула HTTP {response.status_code}: {response.text[:200]}")
-    content = (response.json().get("message") or {}).get("content", "").strip()
-    if not content:
-        raise RuntimeError("Визуальная модель вернула пустой ответ.")
-    return content
+    image = base64.b64encode(normalized).decode("ascii")
+    prompt = (question or "Опиши изображение и перепиши видимый текст.").strip()
+    # Qwen3-VL can consume its generation budget in thinking and produce empty
+    # message.content. Explicit think=False reserves output for the final answer.
+    visual_prompt = (
+        "Внимательно рассмотри изображение. Прочитай видимый текст, "
+        "цифры и денежные суммы. Ответь на русском, опираясь только "
+        "на изображение. Если что-то не читается, прямо скажи об этом.\n"
+        "Вопрос пользователя: " + prompt[:1800]
+    )
+    options = {"num_predict": 1400, "num_ctx": 4096, "temperature": 0.2}
+    attempts = [
+        ("chat", "/api/chat", {
+            "model": model, "stream": False, "think": False,
+            "messages": [{"role": "user", "content": visual_prompt,
+                          "images": [image]}],
+            "options": options, "keep_alive": "5m",
+        }),
+        ("generate", "/api/generate", {
+            "model": model, "stream": False, "think": False,
+            "prompt": visual_prompt, "images": [image],
+            "options": options, "keep_alive": "5m",
+        }),
+    ]
+    errors = []
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout, connect=12.0)
+    ) as client:
+        for index, (endpoint, path, payload) in enumerate(attempts, start=1):
+            try:
+                response = await client.post(f"{ollama_url.rstrip('/')}{path}", json=payload)
+                if response.status_code == 404:
+                    raise RuntimeError(f"Модель {model} не найдена в Ollama.")
+                # Some older Ollama builds do not accept think=False: retrying
+                # generate may be supported even when chat options differ.
+                if response.status_code >= 400:
+                    errors.append(
+                        f"{endpoint}: HTTP {response.status_code} {response.text[:160]}"
+                    )
+                    continue
+                body = response.json()
+                answer = _vision_content(body, endpoint)
+                if answer:
+                    return answer
+                stats = {
+                    "done_reason": body.get("done_reason"),
+                    "eval_count": body.get("eval_count"),
+                    "prompt_eval_count": body.get("prompt_eval_count"),
+                }
+                errors.append(f"{endpoint}: пустой ответ, stats={stats}")
+            except (httpx.HTTPError, ValueError) as exc:
+                errors.append(f"{endpoint}: {type(exc).__name__}: {str(exc)[:160]}")
+    raise RuntimeError(
+        "Визуальная модель не смогла сформировать ответ после двух попыток: "
+        + "; ".join(errors)
+    )
 
 
 def extract_unregulated_sections(data: bytes):
