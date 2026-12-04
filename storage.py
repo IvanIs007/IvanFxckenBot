@@ -111,6 +111,16 @@ async def connect():
             )
         """)
         await con.execute("""
+            CREATE TABLE IF NOT EXISTS visual_observations (
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                observation TEXT NOT NULL,
+                original_question TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(owner_id, dialog_key)
+            )
+        """)
+        await con.execute("""
             CREATE TABLE IF NOT EXISTS document_mode_settings (
                 owner_id BIGINT NOT NULL,
                 dialog_key TEXT NOT NULL,
@@ -201,6 +211,49 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                  ))
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs, document_id,
+        )
+
+
+async def save_visual_observation(owner_id: int, dialog_key: str,
+                                  observation: str, original_question: str) -> None:
+    """Save only observed text, not image bytes or a previous inferred answer."""
+    if pool is None:
+        raise RuntimeError("PostgreSQL не подключён")
+    async with pool.acquire() as con:
+        await con.execute(
+            """INSERT INTO visual_observations
+                   (owner_id, dialog_key, observation, original_question)
+               VALUES ($1,$2,$3,$4)
+               ON CONFLICT(owner_id,dialog_key) DO UPDATE SET
+                 observation=EXCLUDED.observation,
+                 original_question=EXCLUDED.original_question,
+                 updated_at=NOW()""",
+            owner_id, dialog_key, observation[:7500], original_question[:1300],
+        )
+
+
+async def load_visual_observation(owner_id: int, dialog_key: str):
+    """Image context is isolated by user and dialog, and expires after 30 days."""
+    if pool is None:
+        return None
+    async with pool.acquire() as con:
+        return await con.fetchrow(
+            """SELECT observation, original_question, updated_at
+               FROM visual_observations
+               WHERE owner_id=$1 AND dialog_key=$2
+                 AND updated_at > NOW() - INTERVAL '30 days'""",
+            owner_id, dialog_key,
+        )
+
+
+async def clear_visual_observation(owner_id: int, dialog_key: str) -> None:
+    if pool is None:
+        return
+    async with pool.acquire() as con:
+        await con.execute(
+            """DELETE FROM visual_observations
+               WHERE owner_id=$1 AND dialog_key=$2""",
+            owner_id, dialog_key,
         )
 
 
