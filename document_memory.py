@@ -150,6 +150,9 @@ FOLLOWUP = (
     "к какой", "к каким", "какой деятельности", "какому виду",
     "из найденного", "из предыдущего", "покажи второй", "покажи первый",
     "раскрой подробнее", "объясни подробнее", "это занятие",
+    "они развивают", "они формируют", "они помогают", "их развивают",
+    "какие навыки", "чему они", "что они", "для чего они", "их цели",
+    "в предыдущем ответе",
 )
 
 
@@ -167,7 +170,9 @@ def exact_fragment_number(query: str):
 
 def is_search_followup(query: str) -> bool:
     text = query.casefold()
-    return any(s in text for s in FOLLOWUP)
+    return any(s in text for s in FOLLOWUP) or bool(re.search(
+        r"(?i)^(?:а\\s+)?(?:теперь|далее)\\s+(?:объясни|расскажи|поясни)", text
+    ))
 
 
 def is_structured_week_request(query: str) -> bool:
