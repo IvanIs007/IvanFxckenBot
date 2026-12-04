@@ -6,6 +6,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py local_main.py storage.py developer_agent.py telegram_format.py attachments.py ./
+COPY main.py local_main.py storage.py developer_agent.py telegram_format.py attachments.py document_memory.py ./
 
 CMD ["python", "local_main.py"]
