@@ -111,6 +111,14 @@ async def connect():
             )
         """)
         await con.execute("""
+            CREATE TABLE IF NOT EXISTS document_mode_settings (
+                owner_id BIGINT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                PRIMARY KEY(owner_id, dialog_key)
+            )
+        """)
+        await con.execute("""
             CREATE TABLE IF NOT EXISTS document_workspaces (
                 owner_id BIGINT NOT NULL,
                 dialog_key TEXT NOT NULL,
@@ -194,6 +202,57 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
                ORDER BY c.id""",
             owner_id, dialog_key, limit_docs, document_id,
         )
+
+
+async def document_mode_enabled(owner_id: int, dialog_key: str) -> bool:
+    """Enabled by default for existing document dialogs; no cross-dialog lookup."""
+    if pool is None:
+        return False
+    async with pool.acquire() as con:
+        value = await con.fetchval(
+            """SELECT enabled FROM document_mode_settings
+               WHERE owner_id=$1 AND dialog_key=$2""",
+            owner_id, dialog_key,
+        )
+        return True if value is None else bool(value)
+
+
+async def set_document_mode(owner_id: int, dialog_key: str, enabled: bool) -> None:
+    if pool is None:
+        raise RuntimeError("PostgreSQL не подключён")
+    async with pool.acquire() as con:
+        await con.execute(
+            """INSERT INTO document_mode_settings(owner_id, dialog_key, enabled)
+               VALUES ($1,$2,$3)
+               ON CONFLICT(owner_id, dialog_key) DO UPDATE SET enabled=EXCLUDED.enabled""",
+            owner_id, dialog_key, enabled,
+        )
+
+
+async def clear_document_session_context(owner_id: int, dialog_key: str) -> None:
+    """Close the active document workflow without deleting uploaded files."""
+    if pool is None:
+        return
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute(
+                """INSERT INTO document_mode_settings(owner_id, dialog_key, enabled)
+                   VALUES ($1,$2,FALSE)
+                   ON CONFLICT(owner_id,dialog_key) DO UPDATE SET enabled=FALSE""",
+                owner_id, dialog_key,
+            )
+            await con.execute(
+                "DELETE FROM document_search_state WHERE owner_id=$1 AND dialog_key=$2",
+                owner_id, dialog_key,
+            )
+            await con.execute(
+                "DELETE FROM document_workspaces WHERE owner_id=$1 AND dialog_key=$2",
+                owner_id, dialog_key,
+            )
+            await con.execute(
+                "DELETE FROM document_workspace_versions WHERE owner_id=$1 AND dialog_key=$2",
+                owner_id, dialog_key,
+            )
 
 
 async def load_workspace(owner_id: int, dialog_key: str):
