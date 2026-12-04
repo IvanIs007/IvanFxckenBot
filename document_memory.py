@@ -248,18 +248,6 @@ def append_activity_categories(original: str, categories: list, filename: str) -
     return original.rstrip() + "\n\n" + "\n".join(items)
 
 
-def _legacy_quoted_titles(text: str):
-    """Compatibility placeholder for callers preferring guillemet-only matching."""
-    result = []
-    used = set()
-    for match in re.finditer(r"«([^»\n]{4,115})»", text):
-        title = " ".join(match.group(1).split())
-        key = _normalize_activity(title)
-        if key and len(key) >= 6 and key not in used:
-            used.add(key)
-            result.append((title, key))
-    return result
-
 
 TOPIC_STOP = {
     "найди", "занятия", "занятий", "занятие", "какой", "какие",
