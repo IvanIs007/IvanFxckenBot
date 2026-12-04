@@ -3110,6 +3110,36 @@ async def fragment_command(message: Message) -> None:
     )
 
 
+@router.message(Command("work"))
+async def work_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    row = await storage.load_workspace(uid, active_dialog[uid])
+    if not row:
+        await message.answer(
+            "Рабочий список пока не создан. Найди занятия по теме "
+            "в сохранённом документе. /work покажет подтверждённый список."
+        )
+        return
+    await send_long(message, working_state.render(row["payload"]))
+
+
+@router.message(Command("undo"))
+async def undo_work_command(message: Message) -> None:
+    uid = message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    previous = await storage.undo_workspace(uid, active_dialog[uid])
+    if previous is None:
+        await message.answer("Нет изменений рабочего списка, которые можно отменить.")
+        return
+    await send_long(message, "↩️ Предыдущий вид списка восстановлен.\n\n"
+                    + working_state.render(previous))
+
+
 @router.message(Command("files"))
 async def files_command(message: Message) -> None:
     uid = message.from_user.id if message.from_user else None
