@@ -3069,9 +3069,53 @@ async def respond_to_image(message: Message, user_id: int,
     )
     status = await message.answer("🔍 Анализирую изображение локально…")
     try:
-        answer = await attachments.describe_image(
+        logger.info(
+            "Vision request model=%s bytes=%s captioned=%s prompt_chars=%s",
+            VISION_MODEL, len(data), bool(caption.strip()), len(question),
+        )
+        vision_answer = await attachments.describe_image(
             data, question, OLLAMA_URL, VISION_MODEL, LOCAL_TIMEOUT,
         )
+        logger.info(
+            "Vision recognition complete model=%s result_chars=%s",
+            VISION_MODEL, len(vision_answer),
+        )
+        answer = vision_answer
+        if caption.strip():
+            # A visual model reads the screenshot; a text model can then
+            # perform arithmetic or answer the specific question. Never pass
+            # image data to text inference, and never query document memory.
+            try:
+                composed = await asyncio.wait_for(
+                    ask_ai(
+                        [{"role": "user", "content": (
+                            "Вопрос пользователя к изображению:\n"
+                            + question[:1200]
+                            + "\n\nНаблюдения визуальной модели:\n"
+                            + vision_answer[:5500]
+                            + "\n\nОтветь на вопрос по этим наблюдениям. "
+                              "Если нужен расчёт, выполни его точно и кратко. "
+                              "Не утверждай, что видел детали, отсутствующие "
+                              "в наблюдениях. Если данных недостаточно, "
+                              "сообщи об этом. Верни только ответ."
+                        )}],
+                        "local/balanced",
+                        system_prompt=(
+                            "Ты анализируешь текст, прочитанный с изображения. "
+                            "Используй только переданные наблюдения и вопрос. "
+                            "Не обращайся к документам и истории переписки. "
+                            "Не выдумывай числа. Отвечай по-русски."
+                        ),
+                        max_tokens=500,
+                        allow_cloud_fallback=False,
+                    ),
+                    timeout=max(30, min(LOCAL_TIMEOUT, 180)),
+                )
+                if composed.strip():
+                    answer = composed.strip()
+            except Exception:
+                # The vision result is still useful if the second model fails.
+                logger.exception("Vision text reasoning failed; using vision answer")
         key = active_dialog[user_id]
         history = dialogs[user_id][key]
         history.extend([
