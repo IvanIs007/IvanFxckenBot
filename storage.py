@@ -154,7 +154,8 @@ async def save_document(owner_id: int, dialog_key: str, filename: str, content: 
     return doc_id
 
 
-async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int = 3):
+async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int = 3,
+                                 document_id: int | None = None):
     """Fetch chunks from recent documents in this dialog, never other users' files."""
     if pool is None:
         return []
@@ -162,12 +163,14 @@ async def search_document_chunks(owner_id: int, dialog_key: str, limit_docs: int
         return await con.fetch(
             """SELECT c.id, c.chunk_no, c.content, d.id AS document_id, d.filename
                FROM document_chunks c JOIN user_documents d ON d.id=c.document_id
-               WHERE d.owner_id=$1 AND d.dialog_key=$2 AND d.id IN (
+               WHERE d.owner_id=$1 AND d.dialog_key=$2
+                 AND ($4::BIGINT IS NULL OR d.id=$4)
+                 AND (d.id=$4 OR d.id IN (
                    SELECT id FROM user_documents
                    WHERE owner_id=$1 AND dialog_key=$2 ORDER BY id DESC LIMIT $3
-               )
+                 ))
                ORDER BY c.id""",
-            owner_id, dialog_key, limit_docs,
+            owner_id, dialog_key, limit_docs, document_id,
         )
 
 
@@ -289,7 +292,8 @@ async def save_document_vectors(owner_id: int, document_id: int, model: str, vec
 
 
 async def search_document_vectors(owner_id: int, dialog_key: str, model: str,
-                                  query_vector: list, limit: int = 8):
+                                  query_vector: list, limit: int = 8,
+                                  document_id: int | None = None):
     vector_text = "[" + ",".join(format(float(v), ".8g") for v in query_vector) + "]"
     async with pool.acquire() as con:
         return await con.fetch(
@@ -299,12 +303,14 @@ async def search_document_vectors(owner_id: int, dialog_key: str, model: str,
                JOIN document_chunks c ON c.document_id=v.document_id AND c.chunk_no=v.chunk_no
                JOIN user_documents d ON d.id=v.document_id
                WHERE d.owner_id=$1 AND d.dialog_key=$2 AND v.model=$3
-                 AND d.id IN (
+                 AND ($6::BIGINT IS NULL OR d.id=$6)
+                 AND (d.id=$6 OR d.id IN (
                    SELECT id FROM user_documents WHERE owner_id=$1 AND dialog_key=$2
                    ORDER BY id DESC LIMIT 3
-                 )
+                 ))
                ORDER BY v.embedding <=> $4::vector LIMIT $5""",
             owner_id, dialog_key, model, vector_text, max(1, min(15, limit)),
+            document_id,
         )
 
 
