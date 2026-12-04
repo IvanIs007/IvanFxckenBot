@@ -1303,6 +1303,22 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     if not rp_cfg:
         try:
             rows = await storage.search_document_chunks(user_id, name)
+            if rows and document_memory.is_outline_request(text):
+                # Full-document outline: do not ask an LLM to infer headings from
+                # three arbitrary chunks. Prefer the latest uploaded document.
+                current_doc_id = max(row["document_id"] for row in rows)
+                document_rows = [row for row in rows if row["document_id"] == current_doc_id]
+                outline = document_memory.extract_outline(document_rows)
+                if outline:
+                    title = document_rows[0]["filename"]
+                    answer = (
+                        f"📚 Структура документа «{title}»:\n\n"
+                        + "\n".join(f"{i}. {item}" for i, item in enumerate(outline, 1))
+                    )
+                    history.append({"role": "assistant", "content": answer})
+                    history[:] = history[-MAX_HISTORY_MESSAGES:]
+                    await send_long(message, answer)
+                    return
             if rows:
                 chosen = document_memory.choose_chunks(text, rows, limit=3)
                 document_context = "\n\n".join(
