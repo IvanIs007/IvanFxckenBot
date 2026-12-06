@@ -18,6 +18,7 @@ import semantic_search
 import telegram_format
 import storage
 import personality
+import prompt_editor
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -3632,13 +3633,167 @@ async def voice_handler(message: Message) -> None:
 
 
 def prompt_keyboard(roleplay=False):
-    choices = [("✍️ Свой промпт", "pers_custom_rp" if roleplay else "pers_custom")]
+    choices = [("✍️ Системный промпт", "pe_open:roleplay" if roleplay else "pe_open:custom")]
     if not roleplay:
-        choices += [("🎭 Характер", "pers_list:characters"), ("🎯 Цель", "pers_list:goals"), ("🧭 Направление", "pers_list:directions")]
-    else:
-        choices += [("📂 Сценарий", "pers_list:roleplay")]
-    choices += [("🔄 Сбросить", "pers_reset_rp" if roleplay else "pers_reset"), ("▶️ Продолжить", "pers_skip")]
+        choices += [("🎭 Характер", "pe_open:characters"), ("🖋 Стиль", "pe_open:style"), ("🎯 Цель", "pe_open:goals"), ("🧭 Направление", "pe_open:directions")]
+    choices += [("📖 Текущие настройки", "pe_view"), ("🔄 Сбросить", "pers_reset_rp" if roleplay else "pers_reset"), ("▶️ Продолжить", "pers_skip")]
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c)] for t,c in choices])
+
+# Drafts are bound to a user, chat, dialogue and model; old menu buttons cannot
+# silently redirect an edit to another dialogue.
+prompt_editor_drafts = {}
+
+def pe_keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows])
+
+def pe_context(uid, chat_id, category):
+    return {"dialog":active_dialog[uid],"model":selected_model[uid],"chat":chat_id,"category":category,"nonce":secrets.token_hex(5)}
+
+def pe_valid(uid, chat_id, draft):
+    return bool(draft and draft["chat"]==chat_id and draft["dialog"]==active_dialog[uid] and draft["model"]==selected_model[uid])
+
+async def pe_show(message, uid, category, draft=None):
+    if category in ("model","global") and not is_owner(uid):
+        return
+    if category not in prompt_editor.CATEGORIES:
+        return
+    draft = draft or pe_context(uid,message.chat.id,category)
+    prompt_editor_drafts[uid]=draft
+    text=await prompt_editor.current(uid,draft["dialog"],draft["model"],category)
+    n=draft["nonce"]
+    await message.answer(prompt_editor.CATEGORIES[category]+":")
+    if len(text)>3500:
+        await message.answer_document(BufferedInputFile(text.encode("utf-8"),filename="current_prompt.txt"))
+    else:
+        await message.answer(text or "(Не задан)",parse_mode=None)
+    rows=[("✍️ Написать / изменить","pe_edit:"+n),("💾 Сохранить под названием","pe_save:"+n),("📂 Сохранённые","pe_list:"+n+":0")]
+    if category not in ("model","global"):
+        rows.append(("🔄 Очистить","pe_clear:"+n))
+    rows.append(("↩️ Назад","pe_back:"+n))
+    await message.answer("Выбери действие:",reply_markup=pe_keyboard(rows))
+
+@router.callback_query(F.data.startswith("pe_"))
+async def prompt_editor_callback(callback: CallbackQuery):
+    uid=callback.from_user.id
+    msg=callback.message
+    if not is_allowed(uid) or not msg or msg.chat.type!="private":
+        await callback.answer("Доступно в личном чате.")
+        return
+    ensure_user(uid)
+    await callback.answer()
+    action,*args=callback.data.split(":")
+    if action=="pe_open" and len(args)==1:
+        pending_mode[uid]=None
+        await pe_show(msg,uid,args[0])
+        return
+    if action=="pe_view":
+        await personality.refresh()
+        rp=bool(roleplay_config(selected_model[uid]))
+        categories=["roleplay"] if rp else ["custom","characters","style","goals","directions"]
+        for cat in categories:
+            value=await prompt_editor.current(uid,active_dialog[uid],selected_model[uid],cat)
+            await msg.answer(prompt_editor.CATEGORIES[cat]+":")
+            if len(value)>3500:
+                await msg.answer_document(BufferedInputFile(value.encode(),filename=cat+".txt"))
+            else:
+                await msg.answer(value or "(Не задан)",parse_mode=None)
+        if is_owner(uid):
+            await msg.answer("Общие настройки GitHub:",reply_markup=pe_keyboard([("Промпт текущей модели","pe_open:model"),("Глобальный промпт","pe_open:global")]))
+        return
+    draft=prompt_editor_drafts.get(uid)
+    if not args or not pe_valid(uid,msg.chat.id,draft) or args[0]!=draft["nonce"]:
+        await msg.answer("Меню устарело. Открой /prompt заново.")
+        return
+    cat=draft["category"]
+    if cat in ("model","global") and not is_owner(uid):
+        return
+    n=draft["nonce"]
+    if action=="pe_back":
+        pending_mode[uid]=None
+        await msg.answer("Настройки промптов",reply_markup=prompt_keyboard(bool(roleplay_config(selected_model[uid]))))
+    elif action=="pe_edit":
+        pending_mode[uid]="pers_editor_text"
+        await msg.answer("Отправь новый промпт одним сообщением. /cancel — отмена.")
+    elif action=="pe_save":
+        text=await prompt_editor.current(uid,draft["dialog"],draft["model"],cat)
+        if not text:
+            await msg.answer("Сначала задай непустой промпт.")
+            return
+        draft["save_text"]=text
+        pending_mode[uid]="pers_editor_name"
+        await msg.answer("Введи название сохранённого промпта.")
+    elif action=="pe_list":
+        page=int(args[1]) if len(args)==2 and args[1].isdigit() else 0
+        items=await prompt_editor.saved(uid,cat,page)
+        rows=[(v["name"],"pe_pick:"+n+":"+key) for key,v in items[:10]]
+        if page>0:
+            rows.append(("⬅️ Предыдущая","pe_list:"+n+":"+str(page-1)))
+        if len(items)>10:
+            rows.append(("➡️ Следующая","pe_list:"+n+":"+str(page+1)))
+        rows.append(("↩️ Назад","pe_open:"+cat))
+        await msg.answer("Сохранённые промпты:" if items else "Библиотека пока пуста.",reply_markup=pe_keyboard(rows))
+    elif action=="pe_pick" and len(args)==2:
+        item=await personality.get(uid,"saved:"+cat,args[1])
+        if not item:
+            await msg.answer("Промпт удалён.")
+            return
+        draft["candidate"]=item["text"]
+        draft["saved_id"]=args[1]
+        await msg.answer(item["name"]+" — выбранный промпт")
+        if len(item["text"])>3500:
+            await msg.answer_document(BufferedInputFile(item["text"].encode(),filename="saved_prompt.txt"))
+        else:
+            await msg.answer(item["text"],parse_mode=None)
+        await msg.answer("Применить?",reply_markup=pe_keyboard([("✅ Применить","pe_apply:"+n),("🗑 Удалить из библиотеки","pe_delete:"+n)]))
+    elif action=="pe_delete":
+        if draft.get("saved_id"):
+            await personality.put(uid,"saved:"+cat,draft.pop("saved_id"),None)
+        draft.pop("candidate",None)
+        await pe_show(msg,uid,cat)
+    elif action=="pe_apply" and "candidate" in draft:
+        if cat in ("model","global"):
+            await msg.answer("Это публичный GitHub. Опубликовать текст для всех пользователей?",reply_markup=pe_keyboard([("Опубликовать в TXT","pe_publish:"+n),("Отмена","pe_open:"+cat)]))
+        else:
+            await prompt_editor.apply(uid,draft["dialog"],cat,draft.pop("candidate"))
+            await pe_show(msg,uid,cat)
+    elif action=="pe_publish" and is_owner(uid) and cat in ("model","global") and "candidate" in draft:
+        try:
+            ok=await prompt_editor.publish(cat,draft["model"],draft["candidate"])
+        except Exception as exc:
+            logger.warning("Prompt publication failed: %s",type(exc).__name__)
+            await msg.answer("Не удалось записать TXT в GitHub. Проверь токен, права и наличие файла. Текст не потерян.")
+            return
+        draft.pop("candidate",None)
+        await msg.answer("TXT опубликован и синхронизирован." if ok else "TXT опубликован, но синхронизация пока не удалась.")
+    elif action=="pe_clear" and cat not in ("model","global"):
+        await prompt_editor.apply(uid,draft["dialog"],cat,"")
+        await pe_show(msg,uid,cat)
+
+async def pe_text(message,uid,mode,text):
+    draft=prompt_editor_drafts.get(uid)
+    if not pe_valid(uid,message.chat.id,draft):
+        await message.answer("Диалог или модель изменились. Открой /prompt снова.")
+        return
+    cat=draft["category"]
+    if cat in ("model","global") and not is_owner(uid):
+        return
+    if mode=="pers_editor_name":
+        try:
+            await prompt_editor.save(uid,cat,text,draft.get("save_text",""))
+        except ValueError as exc:
+            pending_mode[uid]=mode
+            await message.answer(str(exc))
+            return
+        await message.answer("Промпт сохранён в личную библиотеку.")
+        await pe_show(message,uid,cat)
+    elif mode=="pers_editor_text":
+        if cat in ("model","global"):
+            draft["candidate"]=text
+            await message.answer("Текст готов. Публикация изменит общий TXT в публичном GitHub.",reply_markup=pe_keyboard([("Опубликовать в TXT","pe_publish:"+draft["nonce"]),("Отмена","pe_open:"+cat)]))
+        else:
+            await prompt_editor.apply(uid,draft["dialog"],cat,text)
+            await message.answer("Промпт применён к текущим настройкам.")
+            await pe_show(message,uid,cat)
 
 @router.message(Command("prompt"))
 async def personality_prompt_menu(message: Message):
@@ -3664,7 +3819,7 @@ async def personality_callback(callback: CallbackQuery):
     if action == "pers_admin":
         if not is_owner(uid):
             return
-        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ввод ключа", "pers_edit:key_prompt"), ("Гость без ключа", "pers_edit:guest_locked"), ("Ключ активирован", "pers_edit:key_success"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
+        rows = [("Общий TXT-промпт GitHub", "pe_open:global"), ("TXT-промпт текущей модели", "pe_open:model"), ("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ввод ключа", "pers_edit:key_prompt"), ("Гость без ключа", "pers_edit:guest_locked"), ("Ключ активирован", "pers_edit:key_success"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
         await msg.answer("Личность Исакова. Отправляйте текст с форматированием и Premium Emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows]))
     elif action == "pers_emoji_add" and is_owner(uid):
         pending_mode[uid] = "pers_emoji_add"
@@ -3724,7 +3879,7 @@ async def personality_callback(callback: CallbackQuery):
         if action.endswith("_rp"):
             await personality.put(uid,"roleplay","system","")
         else:
-            for k in ("characters","goals","directions","custom"):
+            for k in ("characters","style","goals","directions","custom"):
                 await personality.put(uid,scope,k,"")
         await msg.answer("Промпт сброшен.")
     elif action == "pers_skip":
@@ -3754,7 +3909,9 @@ async def chat_handler(message: Message) -> None:
     mode = pending_mode.get(user_id) or ""
     if mode.startswith("pers_"):
         pending_mode[user_id] = None
-        if mode == "pers_emoji_add" and is_owner(user_id):
+        if mode in ("pers_editor_text","pers_editor_name"):
+            await pe_text(message,user_id,mode,message.text if mode=="pers_editor_text" else text)
+        elif mode == "pers_emoji_add" and is_owner(user_id):
             entities = [e for e in (message.entities or []) if e.type == "custom_emoji" and e.custom_emoji_id]
             if len(entities)!=1 or entities[0].offset!=0 or entities[0].length!=len(message.text.encode("utf-16-le"))//2:
                 await message.answer("Нужен ровно один Premium Emoji. Повторите добавление через меню.")

@@ -190,7 +190,7 @@ async def compose(base, uid, dialog, model, roleplay=False):
         if roleplay:
             parts.append(await get(uid, "roleplay", "system", ""))
         else:
-            for key in ("characters", "goals", "directions", "custom"):
+            for key in ("characters", "style", "goals", "directions", "custom"):
                 parts.append(await get(uid, scope, key, ""))
     if opts.get("premium_emoji", True):
         entries = await emoji_entries()

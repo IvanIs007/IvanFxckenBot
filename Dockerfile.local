@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py local_main.py storage.py developer_agent.py telegram_format.py attachments.py document_memory.py semantic_search.py response_edit.py working_state.py visual_memory.py ./
 
-COPY personality.py ./
+COPY personality.py prompt_editor.py ./
 COPY test_guest_access.py test_prompt_files.py ./
 COPY prompts ./prompts
 
