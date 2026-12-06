@@ -30,6 +30,7 @@ async def connect():
                 summaries JSONB NOT NULL DEFAULT '{}'::jsonb
             )
         """)
+        await con.execute("ALTER TABLE bot_user_state ADD COLUMN IF NOT EXISTS dialog_models JSONB NOT NULL DEFAULT '{}'::jsonb")
         await con.execute("""
             CREATE TABLE IF NOT EXISTS developer_proposals (
                 id BIGSERIAL PRIMARY KEY,
@@ -755,10 +756,15 @@ async def load(main):
                 main.dialogs[uid] = {"Диалог 1": []}
             main.active_dialog[uid] = r["active_dialog"] if r["active_dialog"] in main.dialogs[uid] else next(iter(main.dialogs[uid]))
             main.selected_model[uid] = r["selected_model"]
+            models=r["dialog_models"]
+            main.dialog_models[uid]=dict(json.loads(models) if isinstance(models,str) else models)
+            if not main.dialog_models[uid]:
+                main.dialog_models[uid][main.active_dialog[uid]]=r["selected_model"]
             main.dialog_summaries[uid] = dict(json.loads(r["summaries"]) if isinstance(r["summaries"], str) else r["summaries"])
         for uid, dialogs in main.dialogs.items():
             main.active_dialog.setdefault(uid, next(iter(dialogs)))
-            main.selected_model[uid] = main.DEFAULT_MODEL if main.user_has_model(uid, main.DEFAULT_MODEL) else "openrouter/free"
+            main.dialog_models[uid]={name:main.valid_dialog_model(uid,main.dialog_models.get(uid,{}).get(name,main.DEFAULT_MODEL)) for name in dialogs}
+            main.selected_model[uid]=main.dialog_model(uid,main.active_dialog[uid])
             main.dialog_summaries.setdefault(uid, {})
             main.pending_mode[uid] = None
             main.music_downloads[uid] = {}
@@ -772,14 +778,14 @@ async def save(main):
         async with con.transaction():
             for uid, dialogs in main.dialogs.items():
                 await con.execute("""
-                    INSERT INTO bot_user_state (telegram_user_id, active_dialog, selected_model, summaries)
-                    VALUES ($1,$2,$3,$4::jsonb)
+                    INSERT INTO bot_user_state (telegram_user_id, active_dialog, selected_model, summaries, dialog_models)
+                    VALUES ($1,$2,$3,$4::jsonb,$5::jsonb)
                     ON CONFLICT (telegram_user_id) DO UPDATE SET
                     active_dialog=EXCLUDED.active_dialog,
                     selected_model=EXCLUDED.selected_model,
-                    summaries=EXCLUDED.summaries
+                    summaries=EXCLUDED.summaries, dialog_models=EXCLUDED.dialog_models
                 """, uid, main.active_dialog[uid], main.selected_model[uid],
-                    json.dumps(main.dialog_summaries.get(uid, {}), ensure_ascii=False))
+                    json.dumps(main.dialog_summaries.get(uid, {}), ensure_ascii=False),json.dumps(main.dialog_models.get(uid,{}),ensure_ascii=False))
                 existing = await con.fetch(
                     "SELECT id, dialog_key FROM conversations WHERE telegram_user_id=$1", uid)
                 existing_map = {r["dialog_key"]: r["id"] for r in existing}
@@ -835,3 +841,6 @@ async def revoke_guest_key(key_id):
 
 async def has_guest_access(uid):
     return await pool.fetchval("SELECT EXISTS(SELECT 1 FROM guest_keys WHERE redeemed_by=$1 AND NOT revoked)",uid)
+
+async def document_dialog_names(uid):
+    return [r["dialog_key"] for r in await pool.fetch("SELECT DISTINCT dialog_key FROM user_documents WHERE owner_id=$1",uid)]
