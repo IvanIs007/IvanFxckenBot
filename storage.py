@@ -758,7 +758,7 @@ async def load(main):
             main.dialog_summaries[uid] = dict(json.loads(r["summaries"]) if isinstance(r["summaries"], str) else r["summaries"])
         for uid, dialogs in main.dialogs.items():
             main.active_dialog.setdefault(uid, next(iter(dialogs)))
-            main.selected_model.setdefault(uid, main.DEFAULT_MODEL)
+            main.selected_model[uid] = main.DEFAULT_MODEL if main.user_has_model(uid, main.DEFAULT_MODEL) else "openrouter/free"
             main.dialog_summaries.setdefault(uid, {})
             main.pending_mode[uid] = None
             main.music_downloads[uid] = {}

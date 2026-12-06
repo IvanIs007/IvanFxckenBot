@@ -48,7 +48,7 @@ OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
 ALLOWED_TELEGRAM_ID = int(os.environ["ALLOWED_TELEGRAM_ID"])
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-DEFAULT_MODEL = (os.getenv("DEFAULT_MODEL") or "local/auto").strip() or "local/auto"
+DEFAULT_MODEL = (os.getenv("DEFAULT_MODEL") or "chat/deepseek/deepseek-v4.1-flash-1017").strip() or "chat/deepseek/deepseek-v4.1-flash-1017"
 OLLAMA_URL = (os.getenv("OLLAMA_URL") or "http://ollama:11434").rstrip("/")
 LOCAL_FAST = (os.getenv("LOCAL_FAST") or "qwen3:0.6b").strip()
 LOCAL_BALANCED = (os.getenv("LOCAL_BALANCED") or "qwen3:4b").strip()
@@ -104,7 +104,8 @@ VIDEO_MODELS = {
 }
 
 MODEL_OPTIONS = {
-    "local_auto": {"title": "🏠 Qwen Авто (основная, бесплатно)", "model": "local/auto", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
+    "deepseek": {"title": "💚 DeepSeek V4.1 Flash (основная)", "model": "chat/deepseek/deepseek-v4.1-flash-1017", "tier": "cheap", "input_per_m": 0.036, "output_per_m": 0.50},
+    "local_auto": {"title": "🏠 Qwen Авто (бесплатно)", "model": "local/auto", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
     "local_fast": {"title": "⚡ Qwen быстрая · 0.6B", "model": "local/fast", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
     "local_balanced": {"title": "⚖️ Qwen средняя · 4B", "model": "local/balanced", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
     "local_strong": {"title": "🧠 Qwen сложная · 8B", "model": "local/strong", "tier": "cheap", "input_per_m": 0.0, "output_per_m": 0.0},
@@ -739,7 +740,7 @@ async def ask_openrouter(
     max_tokens: int = MAX_OUTPUT_TOKENS,
 ) -> str:
     payload = {
-        "model": model,
+        "model": model.removeprefix("chat/"),
         "messages": [{"role": "system", "content": system_prompt}] + messages,
         "max_tokens": max_tokens,
     }
@@ -2136,6 +2137,8 @@ async def start_handler(message: Message) -> None:
         return
 
     ensure_user(user_id)
+    selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
+    pending_mode[user_id] = None
     await personality.template(message, "owner_greeting" if is_owner(user_id) else "guest_greeting",
         "🏠 Исаков AI · локальный сервер ASUS\n"
         "Docker + Ollama/Qwen + PostgreSQL; облачные модели через OpenRouter.\n\n"
@@ -3824,8 +3827,7 @@ async def chat_handler(message: Message) -> None:
         key_attempts.pop(user_id, None)
         guest_users.add(user_id)
         ensure_user(user_id)
-        if not user_has_model(user_id, selected_model[user_id]):
-            selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
+        selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
         await personality.template(message, "key_success", "✅ Гостевой доступ активирован. Все модели общения доступны. Генерация фото и видео только владельцу.", reply_markup=main_keyboard(user_id))
         return
 

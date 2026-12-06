@@ -99,7 +99,7 @@ async def remove(uid, dialog):
 
 def model_settings(model):
     root = config.get("system_prompt", {})
-    return root.get("models", {}).get(model, {}) if root.get("enabled", True) else {}
+    return root.get("models", {}).get(model, root.get("models", {}).get(model.removeprefix("chat/"), {})) if root.get("enabled", True) else {}
 
 async def compose(base, uid, dialog, model, roleplay=False):
     await refresh()

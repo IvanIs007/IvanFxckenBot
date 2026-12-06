@@ -27,6 +27,14 @@ class GuestAccessTest(unittest.TestCase):
         buttons=[b.text for row in main.main_keyboard(self.uid).keyboard for b in row]
         self.assertNotIn("🖼 Генерация изображений",buttons)
         self.assertNotIn("🎬 Генерация видео",buttons)
+    def test_deepseek_modes(self):
+        normal = main.MODEL_OPTIONS["deepseek"]["model"]
+        rp = main.RP_MODEL_OPTIONS["deepseek_rp"]["model"]
+        self.assertNotEqual(normal, rp)
+        self.assertEqual(normal.removeprefix("chat/"), rp)
+        self.assertIsNone(main.roleplay_config(normal))
+        self.assertIsNotNone(main.roleplay_config(rp))
+
     def test_owner(self):
         self.assertTrue(main.user_has_model(main.ALLOWED_TELEGRAM_ID,main.IMAGE_MODEL))
     def test_keys(self):
