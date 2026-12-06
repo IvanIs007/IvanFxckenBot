@@ -3653,6 +3653,8 @@ def pe_valid(uid, chat_id, draft):
     return bool(draft and draft["chat"]==chat_id and draft["dialog"]==active_dialog[uid] and draft["model"]==selected_model[uid])
 
 async def pe_show(message, uid, category, draft=None):
+    if message.chat.type != "private":
+        return
     if category in ("model","global") and not is_owner(uid):
         return
     if category not in prompt_editor.CATEGORIES:
@@ -3712,6 +3714,7 @@ async def prompt_editor_callback(callback: CallbackQuery):
         return
     n=draft["nonce"]
     if action=="pe_back":
+        prompt_editor_drafts.pop(uid,None)
         pending_mode[uid]=None
         await msg.answer("Настройки промптов",reply_markup=prompt_keyboard(bool(roleplay_config(selected_model[uid]))))
     elif action=="pe_edit":
@@ -3767,6 +3770,9 @@ async def prompt_editor_callback(callback: CallbackQuery):
         await msg.answer("Промпт применён для всех пользователей. GitHub не изменён.")
         await pe_show(msg,uid,cat)
     elif action=="pe_unoverride" and is_owner(uid) and cat in ("model","global"):
+        if not await personality.refresh(True):
+            await msg.answer("GitHub недоступен. Локальная версия сохранена.")
+            return
         await prompt_editor.clear_override(cat,draft["model"])
         await pe_show(msg,uid,cat)
     elif action=="pe_export" and is_owner(uid) and draft.get("saved_id"):
@@ -3808,6 +3814,8 @@ async def pe_text(message,uid,mode,text):
     cat=draft["category"]
     if cat in ("model","global") and not is_owner(uid):
         return
+    if message.chat.type != "private":
+        return
     if mode=="pers_editor_name":
         try:
             await prompt_editor.save(uid,cat,text,draft.get("save_text",""))
@@ -3820,7 +3828,7 @@ async def pe_text(message,uid,mode,text):
     elif mode=="pers_editor_text":
         if cat in ("model","global"):
             draft["candidate"]=text
-            await message.answer("Текст готов. Публикация изменит общий TXT в публичном GitHub.",reply_markup=pe_keyboard([("Опубликовать в TXT","pe_publish:"+draft["nonce"]),("Отмена","pe_open:"+cat)]))
+            await message.answer("Текст готов. Локальное применение не требует токена; публикация изменит публичный GitHub.",reply_markup=pe_keyboard([("✅ Применить локально","pe_override:"+draft["nonce"]),("📤 Опубликовать в TXT (публично)","pe_publish:"+draft["nonce"]),("Отмена","pe_open:"+cat)]))
         else:
             await prompt_editor.apply(uid,draft["dialog"],cat,text)
             await message.answer("Промпт применён к текущим настройкам.")
