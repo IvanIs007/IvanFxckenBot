@@ -2237,6 +2237,7 @@ async def ui_home(message: Message):
     ensure_user(uid)
     pending_mode[uid]=None
     prompt_editor_drafts.pop(uid,None)
+    admin_drafts.pop(uid,None)
     await message.answer("🏠 Главное меню\n\n"+dialog_header(uid),reply_markup=main_keyboard(uid))
 
 @router.message(F.text == "🧰 Инструменты")
@@ -2808,6 +2809,7 @@ async def admin_list_keys_handler(callback: CallbackQuery) -> None:
         if not row["revoked"]:
             buttons.append([InlineKeyboardButton(text=f"Отозвать: {row['code'][:20]}", callback_data=f"guest_revoke:{row['id']}")])
     buttons.append([InlineKeyboardButton(text="➕ Создать ключ",callback_data="admin_create_key")])
+    buttons.append([InlineKeyboardButton(text="‹ Админ-панель",callback_data="adm_home")])
     if callback.message:
         await callback.message.edit_text("\n".join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
@@ -4075,6 +4077,9 @@ async def prompt_editor_callback(callback: CallbackQuery):
     action,*args=callback.data.split(":")
     if action=="pe_open" and len(args)==1:
         pending_mode[uid]=None
+        if is_owner(uid) and args[0] in ("global","model"):
+            await admin_show_prompt(msg,uid,args[0],selected_model[uid] if args[0]=="model" else "")
+            return
         await pe_show(msg,uid,args[0])
         return
     if action=="pe_view":
@@ -4258,20 +4263,22 @@ async def personality_callback(callback: CallbackQuery):
     elif action == "pers_emoji_list" and is_owner(uid):
         entries = await personality.emoji_entries()
         rows = [[InlineKeyboardButton(text=("Удалить: "+k)[:64], callback_data="pers_emoji_del:"+k)] for k in entries if len(("pers_emoji_del:"+k).encode())<=64]
-        await msg.answer("Библиотека: "+(", ".join(entries) or "пуста"),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+        rows.append([InlineKeyboardButton(text="‹ Админ-панель",callback_data="adm_home")])
+        await msg.answer("Библиотека: "+(", ".join(entries) or "пуста"),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     elif action.startswith("pers_emoji_del:") and is_owner(uid):
         await personality.put(0,"emoji",action.split(":",1)[1],None)
         await msg.answer("Эмодзи отключён.")
     elif action == "pers_profiles" and is_owner(uid):
         await personality.refresh()
         rows = [[InlineKeyboardButton(text=v["title"][:60],callback_data="pers_profile:"+k)] for k,v in personality.config.get("personalities",{}).items() if len(("pers_profile:"+k).encode())<=64]
-        await msg.answer("Выберите глобальную личность:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+        rows.append([InlineKeyboardButton(text="‹ Личность и промпты",callback_data="adm_personality")])
+        await msg.answer("Выберите глобальную личность:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     elif action.startswith("pers_profile:") and is_owner(uid):
         await personality.refresh()
         preset = personality.config.get("personalities",{}).get(action.split(":",1)[1])
         if preset:
             await personality.put(0,"global","system",preset["prompt"])
-            await msg.answer("Личность применена.")
+            await msg.answer("Личность применена.",reply_markup=admin_personality_keyboard())
     elif action == "pers_sync" and is_owner(uid):
         status=await msg.answer("🔄 Загружаю конфигурацию GitHub…")
         ok = await personality.refresh(True)
@@ -4281,6 +4288,10 @@ async def personality_callback(callback: CallbackQuery):
     elif action.startswith("pers_edit:") and is_owner(uid):
         key = action.split(":",1)[1]
         if key not in ("system", *personality.TEMPLATE_KEYS):
+            return
+        if key=="system":
+            pending_mode[uid]=None
+            await admin_show_prompt(msg,uid,"identity")
             return
         pending_mode[uid] = "pers_edit:" + key
         await msg.answer("Отправьте новый текст. /cancel — отмена.")

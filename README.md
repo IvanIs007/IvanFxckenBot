@@ -200,3 +200,7 @@ The main keyboard keeps new chat, chats, model, roleplay, prompts and tools. Med
 
 
 Shared owner prompts (global TXT/local override and the global Isakov identity) are applied to owner and guests in normal assistant generation, including document-answer generation. The old inherit_personality flag no longer disables shared identity. Document tasks omit personal style additions and retain source-grounding instructions. Empty chats no longer default to document mode. Internal deterministic lookups, transcription, image evidence extraction and other specialized utilities do not use conversational personality. Prompt logs record presence only, never contents.
+
+
+## Owner panel (new)
+Open /admin in the private bot chat, then “Личность и промпты”. Both global TXT and Isakov identity have full preview, edit, save and named library. Edits apply locally immediately; use explicit upload for the global/model TXT. Model prompt selection no longer changes the active chat. Opening an editor uses local files/cache, not a blocking GitHub refresh. Templates, guest keys, emoji, sync/diagnostics and developer functions have separate screens. Run python -m unittest -v test_admin_ui test_prompt_editor test_prompt_files test_guest_access test_navigation.
