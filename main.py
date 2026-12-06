@@ -238,11 +238,9 @@ video_drafts: Dict[int, dict] = {}
 rename_drafts: Dict[int, str] = {}
 
 # Access-control state. Owner always has full access.
-# Guest keys and redeemed grants currently live in RAM together with dialogs.
+# Guest grants are restored from PostgreSQL; attempts are transient.
 guest_users: set[int] = set()
 key_attempts: Dict[int, list[float]] = {}
-user_model_access: Dict[int, set[str]] = {}
-admin_key_drafts: Dict[int, str] = {}
 
 
 def is_owner(user_id: int | None) -> bool:
@@ -599,7 +597,8 @@ BOT_COMMANDS = [
     ("key", "🔑 Ввести ключ доступа"),
     ("help", "❔ Все команды и справка"),
     ("admin", "🔐 Панель администратора"),
-    ("cancel", "❌ Отменить ввод имени диалога"),
+    ("cancel", "❌ Отменить ввод"),
+    ("prompt", "🎭 Настроить системный промпт"),
 ]
 
 
@@ -609,10 +608,8 @@ async def install_bot_commands() -> None:
     Telegram resolves commands by chat scope and client language. Merely
     updating the default scope can leave old lists on individual accounts.
     """
-    commands = [
-        BotCommand(command=name, description=description)
-        for name, description in BOT_COMMANDS
-    ]
+    commands = [BotCommand(command=name, description=description) for name, description in BOT_COMMANDS]
+    guest_commands = [c for c in commands if c.command not in ("image", "video", "admin")]
     scopes = [BotCommandScopeDefault(), BotCommandScopeAllPrivateChats()]
     # storage.load() has already restored users when local_main calls this.
     user_ids = sorted({int(uid) for uid in dialogs} | {ALLOWED_TELEGRAM_ID})
@@ -624,7 +621,7 @@ async def install_bot_commands() -> None:
         for language in (None, "ru", "en"):
             try:
                 await bot.set_my_commands(
-                    commands, scope=scope, language_code=language,
+                    commands if isinstance(scope, BotCommandScopeChat) and scope.chat_id == ALLOWED_TELEGRAM_ID else guest_commands, scope=scope, language_code=language,
                 )
             except Exception:
                 logger.exception(
@@ -2157,7 +2154,7 @@ async def help_handler(message: Message) -> None:
     ensure_user(user_id)
     await message.answer(
         "📌 Команды и кнопки:\n\n"
-        + "\n".join(f"/{name} — {description}" for name, description in BOT_COMMANDS)
+        + "\n".join(f"/{name} — {description}" for name, description in BOT_COMMANDS if is_owner(user_id) or name not in ("image","video","admin"))
         + "\n\n"
         + "Фото и документы: JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG, PY.\n"
         "Фото анализируются локально через Qwen3-VL; требуется установить модель в Ollama.\n"
@@ -2355,7 +2352,13 @@ async def delete_dialog_confirm(callback: CallbackQuery) -> None:
 @router.message(Command("cancel"))
 async def cancel_dialog_rename(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
-    if user_id is None or not is_allowed(user_id):
+    if user_id is None:
+        return
+    if pending_mode.get(user_id) == "access_key":
+        pending_mode[user_id] = None
+        await message.answer("Ввод ключа отменён.")
+        return
+    if not is_allowed(user_id):
         return
     if (pending_mode.get(user_id) or "").startswith("pers_"):
         pending_mode[user_id] = None
@@ -2374,6 +2377,9 @@ async def access_key_prompt_handler(message: Message) -> None:
     if user_id is None:
         return
 
+    if message.chat.type != "private":
+        await message.answer("Вводите ключ только в личном чате с ботом.")
+        return
     pending_mode[user_id] = "access_key"
     await personality.template(message, "key_prompt", "🔑 Отправь гостевой ключ одним сообщением.\nПосле активации доступны все модели общения, кроме генерации изображений и видео.")
 
@@ -2621,6 +2627,9 @@ async def admin_create_key_handler(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
         await callback.answer("Нет доступа")
         return
+    if not callback.message or callback.message.chat.type != "private":
+        await callback.answer("Создавайте ключи только в личном чате.",show_alert=True)
+        return
     code = generate_access_code()
     await storage.create_guest_key(code)
     await callback.answer("Ключ создан")
@@ -2642,6 +2651,8 @@ async def admin_list_keys_handler(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
         return
     await callback.answer()
+    if not callback.message or callback.message.chat.type != "private":
+        return
     rows = await storage.list_guest_keys()
     lines = ["📋 Последние 20 гостевых ключей:"]
     buttons = []
@@ -3793,6 +3804,8 @@ async def chat_handler(message: Message) -> None:
         return
 
     if pending_mode.get(user_id) == "access_key":
+        if message.chat.type != "private":
+            return
         import time
         now = time.monotonic()
         attempts = [t for t in key_attempts.get(user_id, []) if now-t < 300]
