@@ -844,3 +844,28 @@ async def has_guest_access(uid):
 
 async def document_dialog_names(uid):
     return [r["dialog_key"] for r in await pool.fetch("SELECT DISTINCT dialog_key FROM user_documents WHERE owner_id=$1",uid)]
+
+# Names are user-scoped keys for file and prompt storage.
+DIALOG_CONTEXT_TABLES=("user_documents","document_search_state","visual_observations","document_mode_settings","document_workspaces","document_workspace_versions")
+
+async def rename_dialog_context(uid,old,new):
+    if old==new:
+        return
+    async with pool.acquire() as con:
+        async with con.transaction():
+            for table in DIALOG_CONTEXT_TABLES:
+                if await con.fetchval(f"SELECT EXISTS(SELECT 1 FROM {table} WHERE owner_id=$1 AND dialog_key=$2)",uid,new):
+                    # An orphaned empty-mode flag may remain after an older deletion.
+                    if table=="document_mode_settings":
+                        await con.execute("DELETE FROM document_mode_settings WHERE owner_id=$1 AND dialog_key=$2",uid,new)
+                    else:
+                        raise ValueError("Target dialogue already has stored context")
+                await con.execute(f"UPDATE {table} SET dialog_key=$3 WHERE owner_id=$1 AND dialog_key=$2",uid,old,new)
+            await con.execute("UPDATE personality_settings SET scope=$3 WHERE owner_id=$1 AND scope=$2",uid,"dialog:"+old,"dialog:"+new)
+
+async def delete_dialog_context(uid,name):
+    async with pool.acquire() as con:
+        async with con.transaction():
+            for table in reversed(DIALOG_CONTEXT_TABLES):
+                await con.execute(f"DELETE FROM {table} WHERE owner_id=$1 AND dialog_key=$2",uid,name)
+            await con.execute("DELETE FROM personality_settings WHERE owner_id=$1 AND scope=$2",uid,"dialog:"+name)

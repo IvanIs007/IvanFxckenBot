@@ -240,6 +240,7 @@ active_dialog: Dict[int, str] = {}
 selected_model: Dict[int, str] = {}
 dialog_models: Dict[int, Dict[str, str]] = {}
 dialog_tokens: Dict[int, Dict[str, str]] = {}
+rp_confirmations: Dict[int, tuple] = {}
 pending_mode: Dict[int, str | None] = {}
 dialog_summaries: Dict[int, Dict[str, str]] = {}
 music_downloads: Dict[int, Dict[str, dict]] = {}
@@ -346,7 +347,7 @@ def default_chat_model(uid):
     return DEFAULT_MODEL if user_has_model(uid,DEFAULT_MODEL) else "openrouter/free"
 
 def valid_dialog_model(uid, model):
-    return model if model in guest_model_ids() and user_has_model(uid,model) else default_chat_model(uid)
+    return model if model in {item["model"] for item in MODEL_OPTIONS.values()} | {item["model"] for item in RP_MODEL_OPTIONS.values()} and user_has_model(uid,model) else default_chat_model(uid)
 
 def dialog_model(uid, name):
     return valid_dialog_model(uid,dialog_models.get(uid,{}).get(name,default_chat_model(uid)))
@@ -363,6 +364,7 @@ def activate_dialog(uid,name):
     rename_drafts.pop(uid,None)
     prompt_editor_drafts.pop(uid,None)
     video_drafts[uid]={}
+    rp_confirmations.pop(uid,None)
 
 def dialog_token(uid,name):
     return dialog_tokens.setdefault(uid,{}).setdefault(name,secrets.token_hex(8))
@@ -462,7 +464,7 @@ def tools_keyboard(uid):
     rows=[["📚 Документы","🎙 Голосовые нейронки"],["🎵 Поиск музыки","ℹ️ Статус"],["📌 Команды","🧹 Очистить диалог"]]
     if is_owner(uid):
         rows.insert(1,["🖼 Генерация изображений","🎬 Генерация видео"])
-    rows.append(["🏠 Главное меню"])
+    rows.append(["🔑 Ввести ключ доступа","🏠 Главное меню"])
     return reply_menu(rows)
 
 def documents_keyboard():
@@ -2254,7 +2256,7 @@ async def ui_documents(message: Message):
     name=active_dialog[uid]
     docs=await storage.list_documents(uid,name)
     mode=bool(docs) and await storage.document_mode_enabled(uid,name)
-    await message.answer(f"📚 Документы · {name}\nФайлов: {len(docs)}\nПоиск по документам: {'включён' if mode else 'выключен'}\n\nДля добавления отправь файл.",reply_markup=documents_keyboard())
+    await message.answer(f"📚 Документы · {name}\nФайлов: {len(docs)}\nПоиск по документам: {'включён' if mode else 'выключен'}\n\nДля добавления отправь файл. Выход из режима документов сбрасывает историю контекста, но сохраняет файлы.",reply_markup=documents_keyboard())
 
 @router.message(Command("help"))
 @router.message(F.text == "📌 Команды")
@@ -2428,7 +2430,7 @@ async def delete_dialog_prompt(callback: CallbackQuery) -> None:
     await callback.answer()
     if callback.message:
         await callback.message.edit_text(
-            f"🗑 Удалить «{name}» со всей историей и краткой памятью? "
+            f"🗑 Удалить «{name}» со всей историей, настройками и загруженными файлами? "
             "Это действие нельзя отменить.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"dialog_delete_confirm:{callback.data.split(':', 1)[1]}"),
@@ -2459,11 +2461,10 @@ async def delete_dialog_confirm(callback: CallbackQuery) -> None:
     if name is None:
         await callback.answer("Диалог уже недоступен", show_alert=True)
         return
-    await personality.remove(user_id, name)
+    await storage.delete_dialog_context(user_id,name)
     del dialogs[user_id][name]
     dialog_models.get(user_id,{}).pop(name,None)
     dialog_tokens.get(user_id,{}).pop(name,None)
-    await storage.clear_visual_observation(user_id, name)
     dialog_summaries[user_id].pop(name, None)
     if rename_drafts.get(user_id) == name:
         rename_drafts.pop(user_id, None)
@@ -2492,6 +2493,7 @@ async def cancel_dialog_rename(message: Message) -> None:
     if not is_allowed(user_id):
         return
     if (pending_mode.get(user_id) or "").startswith("pers_"):
+        prompt_editor_drafts.pop(user_id,None)
         pending_mode[user_id] = None
         await message.answer("Настройка отменена.")
         return
@@ -2499,6 +2501,11 @@ async def cancel_dialog_rename(message: Message) -> None:
         pending_mode[user_id] = None
         rename_drafts.pop(user_id, None)
         await message.answer("Переименование отменено.")
+        return
+    pending_mode[user_id]=None
+    video_drafts[user_id]={}
+    rp_confirmations.pop(user_id,None)
+    await message.answer("Режим отменён.",reply_markup=main_keyboard(user_id))
 
 
 @router.message(Command("key"))
@@ -2922,7 +2929,7 @@ async def cancel_expensive_model_handler(callback: CallbackQuery) -> None:
 
     await callback.answer("Отменено")
     if callback.message:
-        await callback.message.edit_text("Переключение на дорогую модель отменено.")
+        await edit_menu(callback.message,"🧠 Выбери категорию",models_keyboard(callback.from_user.id))
 
 
 @router.message(Command("roleplay"))
@@ -2958,6 +2965,10 @@ async def roleplay_model_warning_handler(callback: CallbackQuery) -> None:
         await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
         return
 
+    if not callback.message:
+        await callback.answer("Меню недоступно")
+        return
+    rp_confirmations[callback.from_user.id]=(callback.message.chat.id,callback.message.message_id,key)
     estimate = estimate_long_rp_cost(item)
     context_k = item["context_tokens"] / 1000
     if item.get("local_style"):
@@ -3013,6 +3024,10 @@ async def roleplay_model_confirm_handler(callback: CallbackQuery) -> None:
         await callback.answer("У вас нет ключа доступа к этой модели", show_alert=True)
         return
 
+    if not callback.message or rp_confirmations.get(user_id)!=(callback.message.chat.id,callback.message.message_id,key):
+        await callback.answer("Меню устарело. Выбери модель заново.",show_alert=True)
+        return
+    rp_confirmations.pop(user_id,None)
     name=await create_dialog(user_id,item["model"])
     await callback.answer("Новый ролевой диалог создан")
     if callback.message:
@@ -3026,9 +3041,10 @@ async def roleplay_model_cancel_handler(callback: CallbackQuery) -> None:
     if not is_allowed(callback.from_user.id):
         return
 
+    rp_confirmations.pop(callback.from_user.id,None)
     await callback.answer("Отменено")
     if callback.message:
-        await callback.message.edit_text("Переключение RP-модели отменено.")
+        await edit_menu(callback.message,"🎭 Выбери ролевую модель. Будет создан отдельный диалог.",roleplay_models_keyboard())
 
 
 @router.message(Command("clear"))
@@ -3793,8 +3809,12 @@ def prompt_keyboard(roleplay=False):
     choices = [("✍️ Системный промпт", "pe_open:roleplay" if roleplay else "pe_open:custom")]
     if not roleplay:
         choices += [("🎭 Характер", "pe_open:characters"), ("🖋 Стиль", "pe_open:style"), ("🎯 Цель", "pe_open:goals"), ("🧭 Направление", "pe_open:directions")]
-    choices += [("📖 Текущие настройки", "pe_view"), ("🔄 Сбросить", "pers_reset_rp" if roleplay else "pers_reset"), ("▶️ Продолжить", "pers_skip")]
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c)] for t,c in choices])
+    rows=[[InlineKeyboardButton(text=choices[0][0],callback_data=choices[0][1])]]
+    for i in range(1,len(choices),2):
+        rows.append([InlineKeyboardButton(text=t,callback_data=c) for t,c in choices[i:i+2]])
+    rows.append([InlineKeyboardButton(text="📖 Текущие настройки",callback_data="pe_view"),InlineKeyboardButton(text="🔄 Сбросить",callback_data="pers_reset_rp" if roleplay else "pers_reset")])
+    rows.append([InlineKeyboardButton(text="▶️ Продолжить",callback_data="pers_skip")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 # Drafts are bound to a user, chat, dialogue and model; old menu buttons cannot
 # silently redirect an edit to another dialogue.
@@ -4149,17 +4169,22 @@ async def chat_handler(message: Message) -> None:
             await message.answer("Диалог уже недоступен.")
         elif not new_name or len(new_name) > 60:
             await message.answer("Название должно содержать от 1 до 60 символов.")
-        elif new_name in dialogs[user_id] and new_name != old_name:
-            await message.answer("Диалог с таким названием уже существует.")
+        elif new_name == old_name:
+            await message.answer("Название не изменилось.")
+        elif new_name in dialogs[user_id] or new_name in await storage.document_dialog_names(user_id):
+            await message.answer("Название уже занято диалогом или сохранёнными файлами.")
         else:
+            try:
+                await storage.rename_dialog_context(user_id,old_name,new_name)
+            except ValueError:
+                await message.answer("Название занято старым контекстом. Выбери другое.")
+                return
             dialogs[user_id] = {
                 (new_name if key == old_name else key): history
                 for key, history in dialogs[user_id].items()
             }
             summary = dialog_summaries[user_id].pop(old_name, "")
             dialog_summaries[user_id][new_name] = summary
-            await storage.rename_visual_observation(user_id, old_name, new_name)
-            await personality.rename(user_id, old_name, new_name)
             model=dialog_models.setdefault(user_id,{}).pop(old_name,default_chat_model(user_id))
             dialog_models[user_id][new_name]=model
             dialog_tokens.get(user_id,{}).pop(old_name,None)
