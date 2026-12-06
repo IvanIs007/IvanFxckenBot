@@ -2032,14 +2032,20 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         try:
             audio=await voice_output.synthesize(answer,OPENROUTER_API_KEY)
             logger.info("Fish Audio TTS OK: %s bytes",len(audio))
+            stage="FFmpeg"
+            ogg=await voice_output.to_voice_ogg(audio)
+            logger.info("Voice OGG/Opus ready: %s bytes",len(ogg))
             stage="Telegram"
-            await message.answer_voice(BufferedInputFile(audio,filename="isakov_voice.mp3"))
+            await message.answer_voice(BufferedInputFile(ogg,filename="isakov_voice.ogg"))
             return
         except Exception as exc:
-            detail=str(exc)[:500] if isinstance(exc,voice_output.SpeechError) else type(exc).__name__
+            detail=voice_output.telegram_detail(exc) if stage=="Telegram" else (str(exc)[:500] if isinstance(exc,voice_output.SpeechError) else type(exc).__name__)
             logger.warning("Fish Audio failure at %s: %s",stage,detail)
             suffix=(" ("+detail+")") if is_owner(user_id) else ""
-            await message.answer("🎙 Озвучка недоступна: "+stage+suffix+". Отправляю текст.",parse_mode=None)
+            notice="🎙 Озвучка недоступна: "+stage+suffix+". Отправляю текст."
+            if stage=="Telegram" and voice_output.voice_forbidden(detail):
+                notice="🎙 Telegram запрещает голосовые в этом чате. Проверь настройки конфиденциальности голосовых сообщений. Отправляю текст."
+            await message.answer(notice,parse_mode=None)
     await send_long(message,answer,premium=premium)
 
 

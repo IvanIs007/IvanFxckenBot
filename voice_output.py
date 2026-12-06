@@ -1,4 +1,5 @@
 """Fish Audio speech output through OpenRouter. No paid fallback."""
+import asyncio
 import os
 import re
 import httpx
@@ -97,6 +98,45 @@ async def synthesize(text,api_key):
         raise SpeechError("Invalid MP3 response")
     return audio
 
+async def to_voice_ogg(audio):
+    """Decode provider audio and re-encode as a single-channel Telegram voice note."""
+    if not audio or len(audio)>MAX_AUDIO_BYTES:
+        raise SpeechError("Invalid input audio size")
+    try:
+        proc=await asyncio.create_subprocess_exec(
+            "ffmpeg","-hide_banner","-loglevel","error","-nostdin",
+            "-i","pipe:0","-map","0:a:0","-vn","-ac","1","-ar","48000",
+            "-c:a","libopus","-b:a","48k","-application","voip",
+            "-f","ogg","pipe:1",stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise SpeechError("FFmpeg not installed") from None
+    try:
+        output,err=await asyncio.wait_for(proc.communicate(audio),timeout=30)
+    except (asyncio.TimeoutError,asyncio.CancelledError):
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise
+    if proc.returncode!=0:
+        raise SpeechError("FFmpeg could not decode provider audio: "+err.decode("utf-8","replace")[:200])
+    if not output.startswith(b"OggS") or b"OpusHead" not in output[:256] or len(output)>MAX_AUDIO_BYTES:
+        raise SpeechError("Invalid OGG/Opus output")
+    return output
+
+def telegram_detail(exc):
+    # TelegramBadRequest.message contains the server explanation, not the
+    # request URL, bot token, or original user text.
+    detail=str(getattr(exc,"message","") or type(exc).__name__)
+    detail=re.sub(r"(?i)(?:bearer\s+|sk-or-v1-)[A-Za-z0-9._-]+","[redacted]",detail)
+    detail=re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b","[redacted]",detail)
+    return detail[:350]
+
+def voice_forbidden(detail):
+    upper=detail.upper()
+    return any(s in upper for s in ("VOICE_MESSAGES_FORBIDDEN","CHAT_SEND_VOICES_FORBIDDEN","VOICE MESSAGES ARE FORBIDDEN","VOICE MESSAGES FORBIDDEN"))
+
 if __name__=="__main__":
     import asyncio
     import sys
@@ -104,7 +144,9 @@ if __name__=="__main__":
         print("Model:",MODEL,"Voice:",voice_id(),flush=True)
         try:
             audio=await synthesize("Привет! Как настроение?",os.environ["OPENROUTER_API_KEY"])
-            print("TTS OK: MP3,",len(audio),"bytes")
+            print("TTS OK: MP3,",len(audio),"bytes",flush=True)
+            ogg=await to_voice_ogg(audio)
+            print("Conversion OK: OGG/Opus,",len(ogg),"bytes")
         except Exception as exc:
             print("TTS FAILED:",type(exc).__name__,str(exc)[:500])
             sys.exit(1)
