@@ -2026,12 +2026,20 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     if reply_mode=="voice" and voice_output.prepare(answer):
         try:
             await bot.send_chat_action(message.chat.id,"record_voice")
+        except Exception:
+            logger.debug("Voice recording status unavailable")
+        stage="TTS"
+        try:
             audio=await voice_output.synthesize(answer,OPENROUTER_API_KEY)
+            logger.info("Fish Audio TTS OK: %s bytes",len(audio))
+            stage="Telegram"
             await message.answer_voice(BufferedInputFile(audio,filename="isakov_voice.mp3"))
             return
         except Exception as exc:
-            logger.warning("Fish Audio voice failed: %s",type(exc).__name__)
-            await message.answer("🎙 Озвучка недоступна. Отправляю текст.")
+            detail=str(exc)[:500] if isinstance(exc,voice_output.SpeechError) else type(exc).__name__
+            logger.warning("Fish Audio failure at %s: %s",stage,detail)
+            suffix=(" ("+detail+")") if is_owner(user_id) else ""
+            await message.answer("🎙 Озвучка недоступна: "+stage+suffix+". Отправляю текст.",parse_mode=None)
     await send_long(message,answer,premium=premium)
 
 
