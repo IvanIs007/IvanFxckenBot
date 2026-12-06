@@ -20,6 +20,7 @@ async def connect():
         min_size=1, max_size=3,
     )
     async with pool.acquire() as con:
+        await con.execute("""CREATE TABLE IF NOT EXISTS personality_settings (owner_id BIGINT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, PRIMARY KEY(owner_id,scope,key))""")
         await con.execute("""
             CREATE TABLE IF NOT EXISTS bot_user_state (
                 telegram_user_id BIGINT PRIMARY KEY,

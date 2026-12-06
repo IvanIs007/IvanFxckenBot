@@ -17,6 +17,7 @@ import visual_memory
 import semantic_search
 import telegram_format
 import storage
+import personality
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -433,6 +434,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="➕ Создать ключ", callback_data="admin_create_key")],
             [InlineKeyboardButton(text="📋 Активные ключи", callback_data="admin_list_keys")],
             [InlineKeyboardButton(text="🛠 Разработка / улучшение", callback_data="dev_menu")],
+            [InlineKeyboardButton(text="🎭 Личность Исакова", callback_data="pers_admin")],
         ]
     )
 
@@ -1837,7 +1839,9 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     )
         except Exception:
             logger.exception("Document retrieval failed")
-    status = await message.answer("Думаю…")
+    if not doc_mode and not document_context:
+        system_prompt = await personality.compose(system_prompt, user_id, name, model_id, bool(rp_cfg))
+    status = await personality.template(message, "waiting", "Думаю…")
 
     try:
         request_history = history
@@ -2118,7 +2122,7 @@ async def start_handler(message: Message) -> None:
         return
 
     ensure_user(user_id)
-    await message.answer(
+    await personality.template(message, "owner_greeting" if is_owner(user_id) else "guest_greeting",
         "🏠 Исаков AI · локальный сервер ASUS\n"
         "Docker + Ollama/Qwen + PostgreSQL; облачные модели через OpenRouter.\n\n"
         f"Активный диалог: {active_dialog[user_id]}\n"
@@ -2336,6 +2340,10 @@ async def delete_dialog_confirm(callback: CallbackQuery) -> None:
 async def cancel_dialog_rename(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
     if user_id is None or not is_allowed(user_id):
+        return
+    if (pending_mode.get(user_id) or "").startswith("pers_"):
+        pending_mode[user_id] = None
+        await message.answer("Настройка отменена.")
         return
     if pending_mode.get(user_id) == "dialog_rename":
         pending_mode[user_id] = None
@@ -2723,6 +2731,8 @@ async def select_model_handler(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             f"Модель переключена на {title}\n{price_hint(key)}"
         )
+        if not item["model"].startswith("local/"):
+            await callback.message.answer("Настройте системный промпт или продолжите.", reply_markup=prompt_keyboard())
 
 
 @router.callback_query(F.data.startswith("model_confirm:"))
@@ -2750,6 +2760,7 @@ async def confirm_expensive_model_handler(callback: CallbackQuery) -> None:
             f"✅ Модель переключена на {item['title']}\n"
             f"{price_hint(key)}"
         )
+        await callback.message.answer("Настройте системный промпт или продолжите.", reply_markup=prompt_keyboard())
 
 
 @router.callback_query(F.data == "model_cancel")
@@ -2778,6 +2789,7 @@ async def roleplay_menu_handler(message: Message) -> None:
         "Перед включением каждой модели покажу оценку цены длинной сессии.",
         reply_markup=roleplay_models_keyboard(),
     )
+    await message.answer("Общий промпт ролевой группы:", reply_markup=prompt_keyboard(True))
 
 
 @router.callback_query(F.data.startswith("rpmodel:"))
@@ -3593,6 +3605,87 @@ async def voice_handler(message: Message) -> None:
     await process_prompt(message, user_id, transcript)
 
 
+def prompt_keyboard(roleplay=False):
+    choices = [("✍️ Свой промпт", "pers_custom_rp" if roleplay else "pers_custom")]
+    if not roleplay:
+        choices += [("🎭 Характер", "pers_list:characters"), ("🎯 Цель", "pers_list:goals"), ("🧭 Направление", "pers_list:directions")]
+    else:
+        choices += [("📂 Сценарий", "pers_list:roleplay")]
+    choices += [("🔄 Сбросить", "pers_reset_rp" if roleplay else "pers_reset"), ("▶️ Продолжить", "pers_skip")]
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c)] for t,c in choices])
+
+@router.message(Command("prompt"))
+async def personality_prompt_menu(message: Message):
+    uid = message.from_user.id
+    if not is_allowed(uid):
+        return
+    ensure_user(uid)
+    await message.answer("Настройки системного промпта", reply_markup=prompt_keyboard(bool(roleplay_config(selected_model[uid]))))
+
+@router.callback_query(F.data.startswith("pers_"))
+async def personality_callback(callback: CallbackQuery):
+    uid = callback.from_user.id
+    action = callback.data
+    if not is_allowed(uid):
+        await callback.answer("Нет доступа")
+        return
+    ensure_user(uid)
+    await callback.answer()
+    msg = callback.message
+    if not msg:
+        return
+    scope = "dialog:" + active_dialog[uid]
+    if action == "pers_admin":
+        if not is_owner(uid):
+            return
+        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ожидание", "pers_edit:waiting"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
+        await msg.answer("Личность Исакова. Отправляйте текст с форматированием и Premium Emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows]))
+    elif action == "pers_sync" and is_owner(uid):
+        ok = await personality.refresh(True)
+        await msg.answer("Промпты обновлены." if ok else "Ошибка синхронизации; сохранена последняя рабочая версия.")
+    elif action == "pers_clear" and is_owner(uid):
+        for k in ("owner_greeting","guest_greeting","waiting"):
+            await personality.put(0,"templates",k,None)
+        await personality.put(0,"global","system","")
+        await msg.answer("Стандартная личность восстановлена.")
+    elif action.startswith("pers_edit:") and is_owner(uid):
+        key = action.split(":",1)[1]
+        if key not in ("system","owner_greeting","guest_greeting","waiting"):
+            return
+        pending_mode[uid] = "pers_edit:" + key
+        await msg.answer("Отправьте новый текст. /cancel — отмена.")
+    elif action in ("pers_custom","pers_custom_rp"):
+        pending_mode[uid] = action
+        await msg.answer("Отправьте системный промпт. /cancel — отмена.")
+    elif action.startswith("pers_list:"):
+        category = action.split(":",1)[1]
+        if category not in ("characters","goals","directions","roleplay"):
+            return
+        await personality.refresh()
+        entries = personality.config.get(category,{})
+        rows = [[InlineKeyboardButton(text=v["title"][:60],callback_data=f"pers_pick:{category}:{k}")] for k,v in entries.items() if len(f"pers_pick:{category}:{k}".encode()) <= 64]
+        await msg.answer("Выберите заготовку:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    elif action.startswith("pers_pick:"):
+        _, category, key = action.split(":",2)
+        if category not in ("characters","goals","directions","roleplay"):
+            return
+        await personality.refresh()
+        preset = personality.config.get(category,{}).get(key)
+        if preset:
+            await personality.put(uid,"roleplay" if category=="roleplay" else scope,"system" if category=="roleplay" else category,preset["prompt"])
+            await msg.answer("Промпт сохранён.", reply_markup=prompt_keyboard(category=="roleplay"))
+    elif action in ("pers_reset","pers_reset_rp"):
+        if action.endswith("_rp"):
+            await personality.put(uid,"roleplay","system","")
+        else:
+            for k in ("characters","goals","directions","custom"):
+                await personality.put(uid,scope,k,"")
+        await msg.answer("Промпт сброшен.")
+    elif action == "pers_skip":
+        if (pending_mode.get(uid) or "").startswith("pers_"):
+            pending_mode[uid] = None
+        await msg.answer("Можно начинать общение.")
+
 @router.message(F.text)
 async def chat_handler(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else None
@@ -3610,6 +3703,21 @@ async def chat_handler(message: Message) -> None:
     if is_allowed(user_id):
         ensure_user(user_id)
     if not text:
+        return
+
+    mode = pending_mode.get(user_id) or ""
+    if mode.startswith("pers_"):
+        pending_mode[user_id] = None
+        if mode.startswith("pers_edit:") and is_owner(user_id):
+            key = mode.split(":",1)[1]
+            if key == "system":
+                await personality.put(0,"global","system",text)
+            elif key in ("owner_greeting","guest_greeting","waiting"):
+                await personality.put(0,"templates",key,personality.capture(message))
+            await message.answer("Настройка сохранена и уже действует.")
+        elif mode in ("pers_custom","pers_custom_rp"):
+            await personality.put(user_id,"roleplay" if mode.endswith("_rp") else "dialog:"+active_dialog[user_id],"system" if mode.endswith("_rp") else "custom",text)
+            await message.answer("Системный промпт сохранён.",reply_markup=prompt_keyboard(mode.endswith("_rp")))
         return
 
     if pending_mode.get(user_id) == "dialog_rename":
@@ -3630,6 +3738,7 @@ async def chat_handler(message: Message) -> None:
             summary = dialog_summaries[user_id].pop(old_name, "")
             dialog_summaries[user_id][new_name] = summary
             await storage.rename_visual_observation(user_id, old_name, new_name)
+            await personality.rename(user_id, old_name, new_name)
             if active_dialog[user_id] == old_name:
                 active_dialog[user_id] = new_name
             await message.answer(
