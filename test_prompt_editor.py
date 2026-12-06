@@ -26,3 +26,37 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_export(self):
         with self.assertRaises(ValueError):
             await prompt_editor.export_saved("style","../bad",{"text":"x"})
+
+class SharedPromptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_and_guest_inherit_both(self):
+        async def read(uid, scope, key, default=""):
+            if (uid, scope, key)==(0,"prompt_override","global"):
+                return "SHARED"
+            if (uid, scope, key)==(0,"global","system"):
+                return "IDENTITY"
+            if scope=="dialog:A" and key=="custom":
+                return f"PRIVATE_{uid}"
+            return default
+        config={"system_prompt":{"enabled":True,"models":{"x":{"inherit_personality":False}}}}
+        with patch.object(personality,"config",config),patch.object(personality,"refresh",AsyncMock()),patch.object(personality,"get",side_effect=read),patch.object(personality,"emoji_entries",AsyncMock(return_value={})):
+            for uid in (42,43):
+                result=await personality.compose("BASE",uid,"A","x")
+                self.assertIn("SHARED",result)
+                self.assertIn("IDENTITY",result)
+                self.assertIn(f"PRIVATE_{uid}",result)
+                self.assertNotIn(f"PRIVATE_{85-uid}",result)
+            doc=await personality.compose("BASE",43,"A","x",document_task=True)
+            self.assertIn("SHARED",doc)
+            self.assertIn("IDENTITY",doc)
+            self.assertNotIn("PRIVATE_",doc)
+    async def test_independent_lookup_failure(self):
+        async def read(uid,scope,key,default=""):
+            if scope=="prompt_override" and key=="global":
+                raise RuntimeError("lookup failed")
+            if scope=="global":
+                return "IDENTITY"
+            return default
+        with patch.object(personality,"config",{"system_prompt":{"default":"TXT"}}),patch.object(personality,"refresh",AsyncMock()),patch.object(personality,"get",side_effect=read),patch.object(personality,"emoji_entries",AsyncMock(return_value={})):
+            result=await personality.compose("BASE",43,"A","x")
+            self.assertIn("TXT",result)
+            self.assertIn("IDENTITY",result)

@@ -174,29 +174,47 @@ def model_settings(model):
     root = config.get("system_prompt", {})
     return root.get("models", {}).get(model, root.get("models", {}).get(model.removeprefix("chat/"), {})) if root.get("enabled", True) else {}
 
-async def compose(base, uid, dialog, model, roleplay=False):
+async def compose(base, uid, dialog, model, roleplay=False, *, document_task=False):
     await refresh()
     root = config.get("system_prompt", {})
     opts = model_settings(model)
     scope = "dialog:" + dialog
     parts = [base]
-    if root.get("enabled", True):
-        parts.append(await get(0, "prompt_override", "global", root.get("default", "")))
-        if opts.get("enabled", True):
-            parts.append(await get(0, "prompt_override", "model:"+model, opts.get("prompt", "")))
-    if opts.get("inherit_personality", True):
-        parts.append(await get(0, "global", "system", ""))
-    if opts.get("allow_user_prompt", True):
+
+    async def read_setting(owner_id, setting_scope, key, fallback=""):
+        # A failed optional lookup must not discard other instructions.
+        try:
+            value = await get(owner_id, setting_scope, key, fallback)
+            return value if isinstance(value, str) else fallback
+        except Exception:
+            log.exception("Prompt setting unavailable: %s/%s", setting_scope, key)
+            return fallback
+
+    # These settings belong to the bot, not the current Telegram account.
+    # Always inherit the owner's shared prompts, even for guests and documents.
+    shared = await read_setting(0, "prompt_override", "global", root.get("default", ""))
+    identity = await read_setting(0, "global", "system")
+    parts.extend([shared, identity])
+    if root.get("enabled", True) and opts.get("enabled", True):
+        parts.append(await read_setting(0, "prompt_override", "model:"+model, opts.get("prompt", "")))
+    if not document_task and opts.get("allow_user_prompt", True):
         if roleplay:
-            parts.append(await get(uid, "roleplay", "system", ""))
+            parts.append(await read_setting(uid, "roleplay", "system"))
         else:
             for key in ("characters", "style", "goals", "directions", "custom"):
-                parts.append(await get(uid, scope, key, ""))
-    if opts.get("premium_emoji", True):
-        entries = await emoji_entries()
-        if entries:
-            parts.append("Используй по смыслу, не чаще необходимого, специальные метки эмодзи: " + "; ".join("[emoji:"+k+"] — "+v["description"] for k,v in entries.items()))
-    return "\n\n".join(p for p in parts if p)
+                parts.append(await read_setting(uid, scope, key))
+    if not document_task and opts.get("premium_emoji", True):
+        try:
+            entries = await emoji_entries()
+            if entries:
+                parts.append("Используй по смыслу, не чаще необходимого, специальные метки эмодзи: " + "; ".join("[emoji:"+k+"] — "+v["description"] for k,v in entries.items()))
+        except Exception:
+            log.exception("Emoji configuration unavailable")
+    if document_task:
+        parts.append("При работе с документами соблюдай исходные требования задачи и точность источников. Общая личность определяет только манеру общения. Не выдумывай сведения и не изменяй содержание документов из-за настроек личности.")
+    # Log presence, not the contents of owner or personal prompts.
+    log.info("Shared prompts composed: global=%s identity=%s document=%s", bool(shared.strip()), bool(identity.strip()), document_task)
+    return "\n\n".join(part for part in parts if part)
 
 async def template(message, key, fallback, **kwargs):
     try:

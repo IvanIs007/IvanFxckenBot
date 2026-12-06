@@ -288,7 +288,14 @@ async def document_mode_enabled(owner_id: int, dialog_key: str) -> bool:
                WHERE owner_id=$1 AND dialog_key=$2""",
             owner_id, dialog_key,
         )
-        return True if value is None else bool(value)
+        if value is not None:
+            return bool(value)
+        # New accounts have no explicit document setting. Existing uploaded
+        # documents retain their legacy implicit mode; empty chats do not.
+        return bool(await con.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM user_documents WHERE owner_id=$1 AND dialog_key=$2)",
+            owner_id, dialog_key,
+        ))
 
 
 async def set_document_mode(owner_id: int, dialog_key: str, enabled: bool) -> None:
