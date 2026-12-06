@@ -3669,6 +3669,8 @@ async def pe_show(message, uid, category, draft=None):
     rows=[("✍️ Написать / изменить","pe_edit:"+n),("💾 Сохранить под названием","pe_save:"+n),("📂 Сохранённые","pe_list:"+n+":0")]
     if category not in ("model","global"):
         rows.append(("🔄 Очистить","pe_clear:"+n))
+    else:
+        rows.append(("↩️ Использовать версию GitHub","pe_unoverride:"+n))
     rows.append(("↩️ Назад","pe_back:"+n))
     await message.answer("Выбери действие:",reply_markup=pe_keyboard(rows))
 
@@ -3687,6 +3689,7 @@ async def prompt_editor_callback(callback: CallbackQuery):
         await pe_show(msg,uid,args[0])
         return
     if action=="pe_view":
+        pending_mode[uid]=None
         await personality.refresh()
         rp=bool(roleplay_config(selected_model[uid]))
         categories=["roleplay"] if rp else ["custom","characters","style","goals","directions"]
@@ -3744,7 +3747,10 @@ async def prompt_editor_callback(callback: CallbackQuery):
             await msg.answer_document(BufferedInputFile(item["text"].encode(),filename="saved_prompt.txt"))
         else:
             await msg.answer(item["text"],parse_mode=None)
-        await msg.answer("Применить?",reply_markup=pe_keyboard([("✅ Применить","pe_apply:"+n),("🗑 Удалить из библиотеки","pe_delete:"+n)]))
+        rows=[("✅ Применить","pe_apply:"+n),("🗑 Удалить из библиотеки","pe_delete:"+n)]
+        if is_owner(uid):
+            rows.append(("📤 Экспорт TXT в GitHub","pe_export:"+n))
+        await msg.answer("Применить?",reply_markup=pe_keyboard(rows))
     elif action=="pe_delete":
         if draft.get("saved_id"):
             await personality.put(uid,"saved:"+cat,draft.pop("saved_id"),None)
@@ -3752,10 +3758,31 @@ async def prompt_editor_callback(callback: CallbackQuery):
         await pe_show(msg,uid,cat)
     elif action=="pe_apply" and "candidate" in draft:
         if cat in ("model","global"):
-            await msg.answer("Это публичный GitHub. Опубликовать текст для всех пользователей?",reply_markup=pe_keyboard([("Опубликовать в TXT","pe_publish:"+n),("Отмена","pe_open:"+cat)]))
+            await msg.answer("Выбери способ применения общего промпта:",reply_markup=pe_keyboard([("✅ Применить локально","pe_override:"+n),("📤 Опубликовать в TXT (публично)","pe_publish:"+n),("Отмена","pe_open:"+cat)]))
         else:
             await prompt_editor.apply(uid,draft["dialog"],cat,draft.pop("candidate"))
             await pe_show(msg,uid,cat)
+    elif action=="pe_override" and is_owner(uid) and cat in ("model","global") and "candidate" in draft:
+        await prompt_editor.override(cat,draft["model"],draft.pop("candidate"))
+        await msg.answer("Промпт применён для всех пользователей. GitHub не изменён.")
+        await pe_show(msg,uid,cat)
+    elif action=="pe_unoverride" and is_owner(uid) and cat in ("model","global"):
+        await prompt_editor.clear_override(cat,draft["model"])
+        await pe_show(msg,uid,cat)
+    elif action=="pe_export" and is_owner(uid) and draft.get("saved_id"):
+        await msg.answer("Экспорт сделает этот текст публичным. Подтверди публикацию:",reply_markup=pe_keyboard([("Подтвердить экспорт","pe_export_yes:"+n),("Отмена","pe_open:"+cat)]))
+    elif action=="pe_export_yes" and is_owner(uid) and draft.get("saved_id"):
+        item=await personality.get(uid,"saved:"+cat,draft["saved_id"])
+        if not item:
+            await msg.answer("Промпт удалён.")
+            return
+        try:
+            path=await prompt_editor.export_saved(cat,draft["saved_id"],item)
+        except Exception as exc:
+            logger.warning("Prompt export failed: %s",type(exc).__name__)
+            await msg.answer("Экспорт не удался. Проверь токен и права. Личная копия сохранена.")
+            return
+        await msg.answer("Экспортирован: "+path,parse_mode=None)
     elif action=="pe_publish" and is_owner(uid) and cat in ("model","global") and "candidate" in draft:
         try:
             ok=await prompt_editor.publish(cat,draft["model"],draft["candidate"])
@@ -3763,8 +3790,12 @@ async def prompt_editor_callback(callback: CallbackQuery):
             logger.warning("Prompt publication failed: %s",type(exc).__name__)
             await msg.answer("Не удалось записать TXT в GitHub. Проверь токен, права и наличие файла. Текст не потерян.")
             return
+        if ok:
+            await prompt_editor.clear_override(cat,draft["model"])
+        else:
+            await prompt_editor.override(cat,draft["model"],draft["candidate"])
         draft.pop("candidate",None)
-        await msg.answer("TXT опубликован и синхронизирован." if ok else "TXT опубликован, но синхронизация пока не удалась.")
+        await msg.answer("TXT опубликован и синхронизирован." if ok else "TXT опубликован; до успешной синхронизации действует локальная копия. Затем выбери версию GitHub в меню.")
     elif action=="pe_clear" and cat not in ("model","global"):
         await prompt_editor.apply(uid,draft["dialog"],cat,"")
         await pe_show(msg,uid,cat)

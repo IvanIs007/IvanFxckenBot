@@ -20,12 +20,14 @@ async def current(uid, dialog, model, category):
     if category in ("model","global"):
         await personality.refresh()
         if category=="global":
-            return personality.config.get("system_prompt",{}).get("default","")
-        return personality.model_settings(model).get("prompt","")
+            return await personality.get(0,"prompt_override","global",personality.config.get("system_prompt",{}).get("default",""))
+        return await personality.get(0,"prompt_override","model:"+model,personality.model_settings(model).get("prompt",""))
     scope,key=target(category,dialog)
     return await personality.get(uid,scope,key,"") or ""
 
 async def apply(uid, dialog, category, text):
+    if category in ("global","model"):
+        raise ValueError("Use owner override explicitly")
     scope,key=target(category,dialog)
     await personality.put(uid,scope,key,personality.prompt_text(text))
 
@@ -73,3 +75,34 @@ async def publish(category, model, text):
         r.raise_for_status()
     # Do not silently report successful synchronization if refresh fails.
     return await personality.refresh(True)
+
+async def override(category, model, text):
+    if category not in ("global","model"):
+        raise ValueError("Invalid override")
+    await personality.put(0,"prompt_override","global" if category=="global" else "model:"+model,personality.prompt_text(text))
+
+async def clear_override(category, model):
+    if category not in ("global","model"):
+        raise ValueError("Invalid override")
+    await storage.pool.execute("DELETE FROM personality_settings WHERE owner_id=0 AND scope='prompt_override' AND key=$1","global" if category=="global" else "model:"+model)
+
+async def export_saved(category, key, item):
+    """Export a named owner preset as a public TXT; personal DB state remains private."""
+    import re
+    if category not in CATEGORIES or not re.fullmatch(r"[0-9a-f]{16}",key):
+        raise ValueError("Invalid export target")
+    token=os.getenv("GITHUB_PROMPT_TOKEN","").strip()
+    if not token:
+        raise RuntimeError("Missing GITHUB_PROMPT_TOKEN")
+    path=personality.prompt_path("saved/"+category+"/"+key+".txt")
+    content=personality.prompt_text(item["text"])
+    headers={"Authorization":"Bearer "+token,"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
+    async with httpx.AsyncClient(timeout=20,headers=headers) as client:
+        r=await client.get(API+path,params={"ref":BRANCH})
+        payload={"message":"Export named prompt via Telegram","content":base64.b64encode(content.encode()).decode(),"branch":BRANCH}
+        if r.status_code!=404:
+            r.raise_for_status()
+            payload["sha"]=r.json()["sha"]
+        result=await client.put(API+path,json=payload)
+        result.raise_for_status()
+    return "prompts/"+path

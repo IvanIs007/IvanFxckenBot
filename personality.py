@@ -181,9 +181,9 @@ async def compose(base, uid, dialog, model, roleplay=False):
     scope = "dialog:" + dialog
     parts = [base]
     if root.get("enabled", True):
-        parts.append(root.get("default", ""))
+        parts.append(await get(0, "prompt_override", "global", root.get("default", "")))
         if opts.get("enabled", True):
-            parts.append(opts.get("prompt", ""))
+            parts.append(await get(0, "prompt_override", "model:"+model, opts.get("prompt", "")))
     if opts.get("inherit_personality", True):
         parts.append(await get(0, "global", "system", ""))
     if opts.get("allow_user_prompt", True):
