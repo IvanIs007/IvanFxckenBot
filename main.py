@@ -20,6 +20,7 @@ import storage
 import personality
 import prompt_editor
 import admin_ui
+import voice_output
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -456,7 +457,7 @@ def reply_menu(rows):
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in row] for row in rows],resize_keyboard=True,input_field_placeholder="Напиши сообщение или выбери действие")
 
 def main_keyboard(user_id: int | None = None) -> ReplyKeyboardMarkup:
-    rows=[["➕ Новый диалог","📂 Мои диалоги"],["🧠 Модель","🎭 Ролевые нейронки"],["⚙️ Промпты","🧰 Инструменты"],["🏠 Главное меню"]]
+    rows=[["➕ Новый диалог","📂 Мои диалоги"],["🧠 Модель","🎭 Ролевые нейронки"],["⚙️ Промпты","🧰 Инструменты"],["💬 Текст","🎙 Голос"],["🏠 Главное меню"]]
     if is_owner(user_id):
         rows[-1].append("🔐 Админ-панель")
     return reply_menu(rows)
@@ -670,7 +671,9 @@ BOT_COMMANDS = [
     ("image", "🎨 Генерация изображений"),
     ("video", "🎬 Генерация видео"),
     ("music", "🎵 Найти музыку"),
-    ("voice", "🎙 О голосовых сообщениях"),
+    ("voice", "🎙 Настройки голосовых ответов"),
+    ("text", "💬 Текстовые ответы"),
+    ("speak", "🎙 Голосовые ответы"),
     ("clear", "🧽 Очистить текущий диалог"),
     ("status", "ℹ️ Состояние бота"),
     ("key", "🔑 Ввести ключ доступа"),
@@ -1922,6 +1925,12 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         except Exception:
             logger.exception("Document retrieval failed")
     status = await personality.template(message, "waiting", "Думаю…")
+    reply_mode = "text"
+    if not doc_mode and not document_context:
+        try:
+            reply_mode = await voice_output.mode(user_id,name)
+        except Exception:
+            logger.exception("Could not load reply mode; using text")
     try:
         system_prompt = await personality.compose(
             system_prompt, user_id, name, model_id, bool(rp_cfg),
@@ -1929,6 +1938,8 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         )
     except Exception:
         logger.exception("Personality configuration failed; using base system prompt")
+    if reply_mode=="voice":
+        system_prompt += "\n\n"+voice_output.VOICE_GUIDANCE
 
     try:
         request_history = history
@@ -2011,7 +2022,17 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         await status.delete()
     except Exception:
         logger.warning("Could not remove thinking status; delivering answer anyway")
-    await send_long(message, answer, premium=not doc_mode and not document_context and personality.model_settings(model_id).get("premium_emoji", True))
+    premium=not doc_mode and not document_context and personality.model_settings(model_id).get("premium_emoji", True)
+    if reply_mode=="voice" and voice_output.prepare(answer):
+        try:
+            await bot.send_chat_action(message.chat.id,"record_voice")
+            audio=await voice_output.synthesize(answer,OPENROUTER_API_KEY)
+            await message.answer_voice(BufferedInputFile(audio,filename="isakov_voice.mp3"))
+            return
+        except Exception as exc:
+            logger.warning("Fish Audio voice failed: %s",type(exc).__name__)
+            await message.answer("🎙 Озвучка недоступна. Отправляю текст.")
+    await send_long(message,answer,premium=premium)
 
 
 async def send_long(message: Message, text: str, premium: bool = False) -> None:
@@ -2294,6 +2315,8 @@ async def status_handler(message: Message) -> None:
         f"Модель: {model_title(selected_model[user_id])}\n"
         f"Image-модель: {IMAGE_MODEL}\n"
         f"Voice-модель: {STT_MODEL}\n"
+        f"Синтез речи: {voice_output.MODEL}\n"
+        f"Формат ответов: {await voice_output.mode(user_id,active_dialog[user_id])}\n"
         f"Сообщений в живой памяти: {len(history)}\n"
         f"Долговременное резюме: {'есть' if dialog_summaries[user_id].get(active_dialog[user_id]) else 'нет'}\n"
         f"Режим: {pending_mode.get(user_id) or 'обычный'}\n"
@@ -3266,17 +3289,51 @@ async def video_cancel_handler(callback: CallbackQuery) -> None:
 @router.message(Command("voice"))
 @router.message(F.text == "🎙 Голосовые нейронки")
 async def voice_info_handler(message: Message) -> None:
-    user_id = message.from_user.id if message.from_user else None
-    if not is_allowed(user_id):
+    uid=message.from_user.id if message.from_user else None
+    if not is_allowed(uid):
         return
-
-    ensure_user(user_id)
+    ensure_user(uid)
+    current=await voice_output.mode(uid,active_dialog[uid])
     await message.answer(
-        "🎙 Голосовые нейронки включены всегда.\n\n"
-        "Просто отправь голосовое сообщение. Я распознаю речь, "
-        "покажу получившийся текст и передам его выбранной нейросети "
-        "как обычный запрос в текущем диалоге."
+        "🎙 Голос Исакова · Fish Audio S3 Pro Free\n\n"
+        "Режим: "+("голос" if current=="voice" else "текст")+"\n"
+        "Отправляй текст или голосовые. Ответы озвучиваются через OpenRouter, если выбран голос. "
+        "Длинные ответы, код и документы остаются текстом. "
+        "Синтез бесплатный, но действуют лимиты провайдера.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💬 Текст",callback_data="reply_mode:text"),InlineKeyboardButton(text="🎙 Голос",callback_data="reply_mode:voice")]])
     )
+
+async def set_reply_mode(message,uid,value):
+    ensure_user(uid)
+    name=active_dialog[uid]
+    await voice_output.set_mode(uid,name,value)
+    label="🎙 Голосовые ответы" if value=="voice" else "💬 Текстовые ответы"
+    notice="\nОтвет будет отправляться в облачный Fish Audio для синтеза. Документы и код остаются текстом." if value=="voice" else ""
+    await message.answer(f"✅ {label}\nДиалог: {name}"+notice,reply_markup=main_keyboard(uid),parse_mode=None)
+
+@router.message(Command("text"))
+@router.message(F.text == "💬 Текст")
+async def reply_text_mode(message: Message):
+    uid=message.from_user.id if message.from_user else None
+    if is_allowed(uid):
+        await set_reply_mode(message,uid,"text")
+
+@router.message(Command("speak"))
+@router.message(F.text == "🎙 Голос")
+async def reply_voice_mode(message: Message):
+    uid=message.from_user.id if message.from_user else None
+    if is_allowed(uid):
+        await set_reply_mode(message,uid,"voice")
+
+@router.callback_query(F.data.startswith("reply_mode:"))
+async def reply_mode_callback(callback: CallbackQuery):
+    uid=callback.from_user.id
+    value=callback.data.split(":",1)[1]
+    if not is_allowed(uid) or not callback.message or value not in ("text","voice"):
+        await callback.answer("Недоступно",show_alert=True)
+        return
+    await callback.answer()
+    await set_reply_mode(callback.message,uid,value)
 
 
 @router.message(Command("image"))
