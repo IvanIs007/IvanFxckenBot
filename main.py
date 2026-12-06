@@ -1924,16 +1924,19 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         await status.delete()
     except Exception:
         logger.warning("Could not remove thinking status; delivering answer anyway")
-    await send_long(message, answer)
+    await send_long(message, answer, premium=not doc_mode and not document_context and personality.model_settings(model_id).get("premium_emoji", True))
 
 
-async def send_long(message: Message, text: str) -> None:
+async def send_long(message: Message, text: str, premium: bool = False) -> None:
     for part in telegram_format.chunks(text):
         try:
-            await message.answer(telegram_format.telegram_html(part), parse_mode="HTML")
+            rendered = telegram_format.telegram_html(part)
+            if premium:
+                rendered = await personality.render_emoji(rendered)
+            await message.answer(rendered, parse_mode="HTML")
         except Exception:
             logger.exception("Telegram HTML formatting failed; sending plain text")
-            await message.answer(part)
+            await message.answer(await personality.plain_emoji(part) if premium else part)
 
 
 
@@ -2085,7 +2088,7 @@ async def start_image_mode(message: Message, user_id: int) -> None:
 
 
 async def generate_and_send_image(message: Message, prompt: str) -> None:
-    status = await message.answer("🖼 Генерирую изображение…")
+    status = await personality.template(message, "image", "🖼 Генерирую изображение…")
 
     try:
         image_bytes, media_type, cost, ext = await generate_image(prompt)
@@ -2194,10 +2197,11 @@ async def new_dialog_handler(message: Message) -> None:
     dialog_summaries[user_id][name] = ""
     active_dialog[user_id] = name
     pending_mode[user_id] = None
+    await personality.remove(user_id, name)
     # Explicitly disable document workflows in a new conversation.
     await storage.clear_document_session_context(user_id, name)
     await storage.clear_visual_observation(user_id, name)
-    await message.answer(
+    await personality.template(message, "new_dialog",
         f"Создан и выбран: {name}. Чистый чат без памяти других диалогов. "
         "Фото можно отправлять без подписи."
     )
@@ -2316,6 +2320,7 @@ async def delete_dialog_confirm(callback: CallbackQuery) -> None:
     if name is None:
         await callback.answer("Диалог уже недоступен", show_alert=True)
         return
+    await personality.remove(user_id, name)
     del dialogs[user_id][name]
     await storage.clear_visual_observation(user_id, name)
     dialog_summaries[user_id].pop(name, None)
@@ -2726,6 +2731,7 @@ async def select_model_handler(callback: CallbackQuery) -> None:
         return
 
     selected_model[user_id] = item["model"]
+    pending_mode[user_id] = None
     await callback.answer(f"Выбрано: {title}")
     if callback.message:
         await callback.message.edit_text(
@@ -2754,6 +2760,7 @@ async def confirm_expensive_model_handler(callback: CallbackQuery) -> None:
         return
 
     selected_model[user_id] = item["model"]
+    pending_mode[user_id] = None
     await callback.answer("Модель включена")
     if callback.message:
         await callback.message.edit_text(
@@ -2872,6 +2879,7 @@ async def roleplay_model_confirm_handler(callback: CallbackQuery) -> None:
             "Длинная память активна: свежая история хранится дословно, "
             "старые сцены автоматически сжимаются в долговременное резюме."
         )
+        await callback.message.answer("Общий промпт ролевой группы:", reply_markup=prompt_keyboard(True))
 
 
 @router.callback_query(F.data == "rp_cancel")
@@ -3137,7 +3145,7 @@ async def respond_to_image(message: Message, user_id: int,
     """Observe the image before answering, keeping evidence per dialog."""
     question = (caption or "").strip()
     observation_question = visual_memory.observation_focus(question)
-    status = await message.answer("🔍 Анализирую изображение локально…")
+    status = await personality.template(message, "vision", "🔍 Анализирую изображение локально…")
     try:
         logger.info(
             "Vision request model=%s bytes=%s captioned=%s",
@@ -3529,7 +3537,7 @@ async def document_read_handler(message: Message) -> None:
     if suffix not in image_suffixes | text_suffixes:
         await message.answer("Поддерживаются JPG, PNG, WEBP, PDF, DOCX, TXT, MD, CSV, JSON, LOG и PY.")
         return
-    status = await message.answer("📄 Читаю вложение…")
+    status = await personality.template(message, "document", "📄 Читаю вложение…")
     try:
         data = await download_attachment(doc.file_id, doc.file_size)
         caption = (message.caption or "").strip()
@@ -3584,7 +3592,7 @@ async def voice_handler(message: Message) -> None:
     if not user_has_model(user_id, STT_MODEL):
         await message.answer("🔒 У вас нет ключа доступа к голосовой модели.")
         return
-    status = await message.answer("🎙 Распознаю голос…")
+    status = await personality.template(message, "voice", "🎙 Распознаю голос…")
 
     try:
         transcript, transcription_cost = await transcribe_voice(message.voice.file_id)
@@ -3638,19 +3646,39 @@ async def personality_callback(callback: CallbackQuery):
     if action == "pers_admin":
         if not is_owner(uid):
             return
-        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ожидание", "pers_edit:waiting"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
+        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
         await msg.answer("Личность Исакова. Отправляйте текст с форматированием и Premium Emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows]))
+    elif action == "pers_emoji_add" and is_owner(uid):
+        pending_mode[uid] = "pers_emoji_add"
+        await msg.answer("Отправьте ровно один Premium Emoji. /cancel — отмена.")
+    elif action == "pers_emoji_list" and is_owner(uid):
+        entries = await personality.emoji_entries()
+        rows = [[InlineKeyboardButton(text=("Удалить: "+k)[:64], callback_data="pers_emoji_del:"+k)] for k in entries if len(("pers_emoji_del:"+k).encode())<=64]
+        await msg.answer("Библиотека: "+(", ".join(entries) or "пуста"),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    elif action.startswith("pers_emoji_del:") and is_owner(uid):
+        await personality.put(0,"emoji",action.split(":",1)[1],None)
+        await msg.answer("Эмодзи отключён.")
+    elif action == "pers_profiles" and is_owner(uid):
+        await personality.refresh()
+        rows = [[InlineKeyboardButton(text=v["title"][:60],callback_data="pers_profile:"+k)] for k,v in personality.config.get("personalities",{}).items() if len(("pers_profile:"+k).encode())<=64]
+        await msg.answer("Выберите глобальную личность:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+    elif action.startswith("pers_profile:") and is_owner(uid):
+        await personality.refresh()
+        preset = personality.config.get("personalities",{}).get(action.split(":",1)[1])
+        if preset:
+            await personality.put(0,"global","system",preset["prompt"])
+            await msg.answer("Личность применена.")
     elif action == "pers_sync" and is_owner(uid):
         ok = await personality.refresh(True)
         await msg.answer("Промпты обновлены." if ok else "Ошибка синхронизации; сохранена последняя рабочая версия.")
     elif action == "pers_clear" and is_owner(uid):
-        for k in ("owner_greeting","guest_greeting","waiting"):
+        for k in personality.TEMPLATE_KEYS:
             await personality.put(0,"templates",k,None)
         await personality.put(0,"global","system","")
         await msg.answer("Стандартная личность восстановлена.")
     elif action.startswith("pers_edit:") and is_owner(uid):
         key = action.split(":",1)[1]
-        if key not in ("system","owner_greeting","guest_greeting","waiting"):
+        if key not in ("system", *personality.TEMPLATE_KEYS):
             return
         pending_mode[uid] = "pers_edit:" + key
         await msg.answer("Отправьте новый текст. /cancel — отмена.")
@@ -3708,11 +3736,32 @@ async def chat_handler(message: Message) -> None:
     mode = pending_mode.get(user_id) or ""
     if mode.startswith("pers_"):
         pending_mode[user_id] = None
-        if mode.startswith("pers_edit:") and is_owner(user_id):
+        if mode == "pers_emoji_add" and is_owner(user_id):
+            entities = [e for e in (message.entities or []) if e.type == "custom_emoji" and e.custom_emoji_id]
+            if len(entities)!=1 or entities[0].offset!=0 or entities[0].length!=len(message.text.encode("utf-16-le"))//2:
+                await message.answer("Нужен ровно один Premium Emoji. Повторите добавление через меню.")
+                return
+            await personality.put(user_id,"draft","emoji",{"id":entities[0].custom_emoji_id,"fallback":message.text})
+            pending_mode[user_id]="pers_emoji_description"
+            await message.answer("Введите название латиницей и описание через пробел, например: black_heart Симпатия и привязанность")
+        elif mode == "pers_emoji_description" and is_owner(user_id):
+            key, _, description = text.partition(" ")
+            import re
+            if not re.fullmatch(r"[a-z0-9_]{1,32}",key) or not description.strip():
+                pending_mode[user_id]="pers_emoji_description"
+                await message.answer("Формат: название описание. Используйте латиницу, цифры и подчёркивания.")
+                return
+            item = await personality.get(user_id,"draft","emoji")
+            if item:
+                item["description"]=description[:400]
+                await personality.put(0,"emoji",key,item)
+                await personality.put(user_id,"draft","emoji",None)
+                await message.answer("Эмодзи сохранён.")
+        elif mode.startswith("pers_edit:") and is_owner(user_id):
             key = mode.split(":",1)[1]
             if key == "system":
                 await personality.put(0,"global","system",text)
-            elif key in ("owner_greeting","guest_greeting","waiting"):
+            elif key in personality.TEMPLATE_KEYS:
                 await personality.put(0,"templates",key,personality.capture(message))
             await message.answer("Настройка сохранена и уже действует.")
         elif mode in ("pers_custom","pers_custom_rp"):

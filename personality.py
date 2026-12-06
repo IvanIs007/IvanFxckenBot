@@ -2,6 +2,8 @@
 import asyncio
 import json
 import logging
+import html
+import re
 import time
 from pathlib import Path
 import httpx
@@ -11,6 +13,7 @@ from aiogram.types import MessageEntity
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).parent / "prompts"
 NAMES = ("system_prompt", "characters", "goals", "directions", "roleplay", "personalities", "emoji")
+TEMPLATE_KEYS = ("owner_greeting","guest_greeting","waiting","new_dialog","document","vision","image","voice")
 BASE = "https://raw.githubusercontent.com/IvanIs007/IvanFxckenBot/local-server/prompts/"
 config = {}
 last_check = 0
@@ -102,6 +105,10 @@ async def compose(base, uid, dialog, model, roleplay=False):
         else:
             for key in ("characters", "goals", "directions", "custom"):
                 parts.append(await get(uid, scope, key, ""))
+    if opts.get("premium_emoji", True):
+        entries = await emoji_entries()
+        if entries:
+            parts.append("Используй по смыслу, не чаще необходимого, специальные метки эмодзи: " + "; ".join("[emoji:"+k+"] — "+v["description"] for k,v in entries.items()))
     return "\n\n".join(p for p in parts if p)
 
 async def template(message, key, fallback, **kwargs):
@@ -116,3 +123,25 @@ async def template(message, key, fallback, **kwargs):
 
 def capture(message):
     return {"text": message.text, "entities": [e.model_dump(mode="json", exclude_none=True) for e in (message.entities or [])]}
+
+async def emoji_entries():
+    if storage.pool is None:
+        return {}
+    rows = await storage.pool.fetch("SELECT key,value FROM personality_settings WHERE owner_id=0 AND scope='emoji' ORDER BY key LIMIT 100")
+    return {r["key"]: json.loads(r["value"]) for r in rows if json.loads(r["value"]) is not None}
+
+EMOJI_TOKEN = re.compile(r"\[emoji:([a-z0-9_]{1,32})\]")
+
+async def render_emoji(rendered):
+    entries = await emoji_entries()
+    def replace(match):
+        item = entries.get(match.group(1))
+        if not item:
+            return ""
+        return '<tg-emoji emoji-id="' + html.escape(item["id"], quote=True) + '">' + html.escape(item["fallback"]) + '</tg-emoji>'
+    # Do not insert custom emoji inside code or pre blocks.
+    return "".join(part if part.startswith(("<code>","<pre>")) else EMOJI_TOKEN.sub(replace,part) for part in re.split(r"(<code>.*?</code>|<pre>.*?</pre>)",rendered,flags=re.S))
+
+async def plain_emoji(text):
+    entries = await emoji_entries()
+    return EMOJI_TOKEN.sub(lambda m: entries.get(m.group(1),{}).get("fallback",""),text)
