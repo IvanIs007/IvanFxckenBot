@@ -17,6 +17,8 @@ TEMPLATE_KEYS = ("owner_greeting","guest_greeting","waiting","new_dialog","docum
 BASE = "https://raw.githubusercontent.com/IvanIs007/IvanFxckenBot/local-server/prompts/"
 config = {}
 last_check = 0
+last_sync_ok = False
+last_remote_sha = None
 lock = asyncio.Lock()
 
 MAX_PROMPT_BYTES = 128 * 1024
@@ -90,29 +92,34 @@ async def read_local_prompt(path):
         raise ValueError("Prompt file too large")
     return target.read_text(encoding="utf-8-sig")
 
-async def refresh(force=False):
-    global last_check
-    async with lock:
-        if not config:
-            for name in NAMES:
-                try:
-                    config[name] = await resolve(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")), read_local_prompt)
-                except (OSError, ValueError, TypeError):
-                    log.exception("Invalid bundled prompt file: %s.json; using safe defaults", name)
-                    config[name] = {}
+async def load_cached():
+    """Initialize from bundled files and DB without a network request."""
+    if not config:
+        for name in NAMES:
             try:
-                cached = await get(0, "github", "config", {})
-                if isinstance(cached, dict):
-                    for name, value in cached.items():
-                        if name in NAMES:
-                            try:
-                                config[name] = validate(name, value)
-                            except (ValueError, TypeError):
-                                log.warning("Invalid cached prompt: %s.json", name)
-            except Exception:
-                log.exception("Cannot load cached prompts; using bundled configuration")
+                config[name] = await resolve(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")), read_local_prompt)
+            except (OSError, ValueError, TypeError):
+                log.exception("Invalid bundled prompt file: %s.json; using safe defaults", name)
+                config[name] = {}
+        try:
+            cached = await get(0, "github", "config", {})
+            if isinstance(cached, dict):
+                for name, value in cached.items():
+                    if name in NAMES:
+                        try:
+                            config[name] = validate(name, value)
+                        except (ValueError, TypeError):
+                            log.warning("Invalid cached prompt: %s.json", name)
+        except Exception:
+            log.exception("Cannot load cached prompts; using bundled configuration")
+
+
+async def refresh(force=False):
+    global last_check, last_sync_ok, last_remote_sha
+    async with lock:
+        await load_cached()
         if not force and last_check and time.monotonic() - last_check < 60:
-            return True
+            return last_sync_ok
         last_check = time.monotonic()
         try:
             async with httpx.AsyncClient(timeout=10) as client:
@@ -123,6 +130,8 @@ async def refresh(force=False):
                 sha = head.json()["sha"]
                 if not re.fullmatch(r"[0-9a-f]{40}", sha):
                     raise ValueError("Invalid GitHub commit")
+                if sha == last_remote_sha and last_sync_ok and not force:
+                    return True
                 base = BASE.replace("/local-server/", "/" + sha + "/")
                 seen = {}
                 async def read_remote(path):
@@ -148,8 +157,11 @@ async def refresh(force=False):
             if storage.pool is not None:
                 await put(0, "github", "config", candidate)
             config.update(candidate)
+            last_remote_sha = sha
+            last_sync_ok = True
             return True
         except Exception:
+            last_sync_ok = False
             log.exception("Prompt sync failed; retaining last valid configuration")
             return False
 

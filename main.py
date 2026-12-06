@@ -19,6 +19,7 @@ import telegram_format
 import storage
 import personality
 import prompt_editor
+import admin_ui
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -492,15 +493,14 @@ def admin_models_keyboard() -> InlineKeyboardMarkup:
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="➕ Создать ключ", callback_data="admin_create_key")],
-            [InlineKeyboardButton(text="📋 Активные ключи", callback_data="admin_list_keys")],
-            [InlineKeyboardButton(text="🛠 Разработка / улучшение", callback_data="dev_menu")],
-            [InlineKeyboardButton(text="🎭 Личность Исакова", callback_data="pers_admin")],
-        ]
-    )
-
+    return pe_keyboard([
+        ("🎭 Личность и промпты","adm_personality"),
+        ("🔑 Гостевой доступ","adm_keys"),
+        ("💬 Сообщения и шаблоны","adm_templates"),
+        ("✨ Premium Emoji","adm_emoji"),
+        ("🔄 GitHub и диагностика","adm_sync"),
+        ("🛠 Разработка / улучшение","dev_menu"),
+    ])
 
 def models_keyboard(user_id=None, tier=None) -> InlineKeyboardMarkup:
     rows=[]
@@ -2494,6 +2494,11 @@ async def cancel_dialog_rename(message: Message) -> None:
         return
     if not is_allowed(user_id):
         return
+    if (pending_mode.get(user_id) or "").startswith("admin_prompt_"):
+        pending_mode[user_id]=None
+        admin_drafts.pop(user_id,None)
+        await message.answer("Редактирование отменено.",reply_markup=admin_panel_keyboard())
+        return
     if (pending_mode.get(user_id) or "").startswith("pers_"):
         prompt_editor_drafts.pop(user_id,None)
         pending_mode[user_id] = None
@@ -2531,12 +2536,13 @@ async def admin_panel_handler(message: Message) -> None:
     if not is_owner(user_id):
         return
 
+    if message.chat.type != "private":
+        await message.answer("Админ-панель доступна в личном чате.")
+        return
     ensure_user(user_id)
-    await message.answer(
-        "🔐 Админ-панель\n\n"
-        "Здесь можно управлять ключами моделей и открыть режим разработки на локальной Qwen.",
-        reply_markup=admin_panel_keyboard(),
-    )
+    pending_mode[user_id]=None
+    admin_drafts.pop(user_id,None)
+    await message.answer(admin_home_text(),reply_markup=admin_panel_keyboard())
 
 
 def developer_keyboard() -> InlineKeyboardMarkup:
@@ -3855,6 +3861,208 @@ async def pe_show(message, uid, category, draft=None):
     rows.append(("↩️ Назад","pe_back:"+n))
     await message.answer("Выбери действие:",reply_markup=pe_keyboard(rows))
 
+# Admin prompt editor is independent of the active conversation/model.
+admin_drafts = {}
+
+def admin_home_text():
+    return "🔐 ИСАКОВ · УПРАВЛЕНИЕ\n\nЛичность, модели, гостевые ключи и интерфейс.\nВыбери раздел."
+
+def admin_personality_keyboard():
+    return pe_keyboard([
+        ("🌐 Общий системный промпт","adm_open:global"),
+        ("🎭 Системный промпт Исакова","adm_open:identity"),
+        ("🧠 Промпты всех моделей","adm_models"),
+        ("📖 Профили личности","pers_profiles"),
+        ("‹ Админ-панель","adm_home"),
+    ])
+
+def admin_model_entries():
+    return {**{"text_"+k:v for k,v in MODEL_OPTIONS.items()},**{"rp_"+k:v for k,v in RP_MODEL_OPTIONS.items()}}
+
+async def admin_show_prompt(message,uid,category,model="",fresh=True):
+    draft=admin_drafts.get(uid)
+    if fresh or not draft:
+        draft={"category":category,"model":model,"chat":message.chat.id,"nonce":secrets.token_hex(5)}
+        admin_drafts[uid]=draft
+    n=draft["nonce"]
+    value=await admin_ui.current(category,model)
+    source=await admin_ui.source(category,model)
+    title=admin_ui.LABELS[category]
+    if category=="model":
+        title+=" · "+model_title(model)
+    rows=[
+        ("📖 Показать полностью","adm_show:"+n),
+        ("✏️ Изменить промпт","adm_edit:"+n),
+        ("💾 Сохранить под названием","adm_save:"+n),
+        ("📂 Сохранённые промпты","adm_library:"+n+":0"),
+    ]
+    if category in ("global","model"):
+        rows.append(("📤 Записать текущий текст в GitHub","adm_upload:"+n))
+        rows.append(("↩️ Версия из GitHub","adm_restore:"+n))
+    rows.append(("‹ Личность и промпты","adm_personality"))
+    await message.answer(title+"\n"+source+"\nДля всех пользователей.\n\n"+(admin_ui.preview(value) if value.strip() else "Промпт пока пустой."),parse_mode=None,reply_markup=pe_keyboard(rows))
+
+@router.callback_query(F.data.startswith("adm_"))
+async def admin_ui_callback(callback: CallbackQuery):
+    uid=callback.from_user.id
+    msg=callback.message
+    if not is_owner(uid) or not msg or msg.chat.type!="private":
+        await callback.answer("Только для владельца в личном чате.",show_alert=True)
+        return
+    ensure_user(uid)
+    await callback.answer()
+    action,*args=callback.data.split(":")
+    try:
+        if action in ("adm_home","adm_personality","adm_models","adm_keys","adm_templates","adm_emoji","adm_sync"):
+            pending_mode[uid]=None
+            admin_drafts.pop(uid,None)
+            prompt_editor_drafts.pop(uid,None)
+            if action=="adm_home":
+                await msg.answer(admin_home_text(),reply_markup=admin_panel_keyboard())
+            elif action=="adm_personality":
+                await msg.answer("🎭 ЛИЧНОСТЬ И ПРОМПТЫ\n\nОбщий текст и личность применяются ко всем пользователям. Индивидуальный промпт дополняет их.",reply_markup=admin_personality_keyboard())
+            elif action=="adm_models":
+                rows=[(v["title"][:60],"adm_model:"+k) for k,v in admin_model_entries().items()]
+                rows.append(("‹ Личность и промпты","adm_personality"))
+                await msg.answer("🧠 Выбери модель для редактирования. Текущий диалог не переключится.",reply_markup=pe_keyboard(rows))
+            elif action=="adm_keys":
+                await msg.answer("🔑 ГОСТЕВОЙ ДОСТУП",reply_markup=pe_keyboard([("➕ Создать ключ","admin_create_key"),("📋 Список ключей","admin_list_keys"),("‹ Админ-панель","adm_home")]))
+            elif action=="adm_templates":
+                await msg.answer("💬 СООБЩЕНИЯ БОТА",reply_markup=pe_keyboard([(v,"adm_tpl:"+k) for k,v in admin_ui.TEMPLATES.items()]+[("‹ Админ-панель","adm_home")]))
+            elif action=="adm_emoji":
+                await msg.answer("✨ PREMIUM EMOJI",reply_markup=pe_keyboard([("➕ Добавить","pers_emoji_add"),("📚 Библиотека","pers_emoji_list"),("‹ Админ-панель","adm_home")]))
+            else:
+                g=await admin_ui.current("global")
+                i=await admin_ui.current("identity")
+                await msg.answer("🔄 СИНХРОНИЗАЦИЯ\n\nОбщий промпт: "+("заполнен" if g.strip() else "пустой")+"\nЛичность: "+("заполнена" if i.strip() else "пустая")+"\nЗапись GitHub: "+("токен настроен" if admin_ui.sync_ready() else "токен отсутствует")+"\nПоследняя синхронизация: "+("успешна" if personality.last_sync_ok else "не подтверждена"),reply_markup=pe_keyboard([("🔄 Загрузить из GitHub","pers_sync"),("‹ Админ-панель","adm_home")]))
+            return
+        if action=="adm_tpl" and len(args)==1 and args[0] in admin_ui.TEMPLATES:
+            key=args[0]
+            item=await personality.get(0,"templates",key)
+            value=item.get("text","") if isinstance(item,dict) else ""
+            admin_drafts[uid]={"category":"template","key":key,"chat":msg.chat.id,"nonce":secrets.token_hex(5)}
+            n=admin_drafts[uid]["nonce"]
+            pending_mode[uid]=None
+            await msg.answer("💬 "+admin_ui.TEMPLATES[key]+"\n\n"+(admin_ui.preview(value) or "Используется встроенное сообщение бота."),parse_mode=None,reply_markup=pe_keyboard([("✏️ Изменить","adm_edit:"+n),("↩️ Встроенный текст","adm_tpl_reset:"+n),("‹ Шаблоны","adm_templates")]))
+            return
+        if action=="adm_open" and args in (["global"],["identity"]):
+            pending_mode[uid]=None
+            await admin_show_prompt(msg,uid,args[0])
+            return
+        if action=="adm_model" and len(args)==1 and args[0] in admin_model_entries():
+            pending_mode[uid]=None
+            await admin_show_prompt(msg,uid,"model",admin_model_entries()[args[0]]["model"])
+            return
+        draft=admin_drafts.get(uid)
+        if not draft or draft["chat"]!=msg.chat.id or not args or args[0]!=draft["nonce"]:
+            await msg.answer("Меню устарело. Открой раздел заново.",reply_markup=admin_panel_keyboard())
+            return
+        cat=draft["category"]
+        model=draft.get("model","")
+        n=draft["nonce"]
+        pending_mode[uid]=None
+        if action=="adm_edit":
+            pending_mode[uid]="admin_prompt_text"
+            await msg.answer("✏️ Отправь новый текст одним сообщением. Он будет сохранён после получения. /cancel — отмена.",reply_markup=pe_keyboard([("Отмена","adm_cancel:"+n)]))
+        elif action=="adm_cancel":
+            if cat=="template":
+                await msg.answer("Изменения отменены.",reply_markup=admin_panel_keyboard())
+            else:
+                await admin_show_prompt(msg,uid,cat,model)
+        elif action=="adm_tpl_reset" and cat=="template":
+            await personality.put(0,"templates",draft["key"],None)
+            await msg.answer("Встроенный текст восстановлен.",reply_markup=admin_panel_keyboard())
+        elif cat=="template":
+            return
+        elif action=="adm_show":
+            value=await admin_ui.current(cat,model)
+            if len(value)>3500:
+                await msg.answer_document(BufferedInputFile(value.encode(),filename="prompt.txt"))
+            else:
+                await msg.answer(value or "(Пусто)",parse_mode=None)
+        elif action=="adm_save":
+            value=await admin_ui.current(cat,model)
+            if not value.strip():
+                await msg.answer("Промпт пустой. Сначала нажми «Изменить».")
+                return
+            draft["save_text"]=value
+            pending_mode[uid]="admin_prompt_name"
+            await msg.answer("💾 Введи название сохранённого варианта. /cancel — отмена.")
+        elif action=="adm_library":
+            page=min(1000,int(args[1])) if len(args)==2 and args[1].isdigit() else 0
+            items=await prompt_editor.saved(uid,cat,page)
+            rows=[(v["name"][:60],"adm_pick:"+n+":"+key) for key,v in items[:10]]
+            if page:
+                rows.append(("‹ Предыдущая","adm_library:"+n+":"+str(page-1)))
+            if len(items)>10:
+                rows.append(("Следующая ›","adm_library:"+n+":"+str(page+1)))
+            rows.append(("‹ Редактор","adm_cancel:"+n))
+            await msg.answer("📂 Сохранённые варианты" if items else "Библиотека пуста.",reply_markup=pe_keyboard(rows))
+        elif action=="adm_pick" and len(args)==2:
+            item=await personality.get(uid,"saved:"+cat,args[1])
+            if not item:
+                await msg.answer("Вариант не найден.")
+                return
+            draft["saved_id"]=args[1]
+            draft["candidate"]=item["text"]
+            await msg.answer(item["name"]+"\n\n"+admin_ui.preview(item["text"]),parse_mode=None,reply_markup=pe_keyboard([("✅ Применить","adm_apply:"+n),("🗑 Удалить вариант","adm_delete:"+n),("‹ Редактор","adm_cancel:"+n)]))
+        elif action=="adm_apply" and "candidate" in draft:
+            await admin_ui.apply(cat,model,draft["candidate"])
+            await msg.answer("✅ Применено для всех пользователей.")
+            await admin_show_prompt(msg,uid,cat,model)
+        elif action=="adm_delete" and draft.get("saved_id"):
+            await personality.put(uid,"saved:"+cat,draft["saved_id"],None)
+            await admin_show_prompt(msg,uid,cat,model)
+        elif action=="adm_upload" and cat in ("global","model"):
+            if not admin_ui.sync_ready():
+                await msg.answer("В .env не задан GITHUB_PROMPT_TOKEN. Локальная версия работает без него.")
+                return
+            draft["candidate"]=await admin_ui.current(cat,model)
+            await msg.answer("Публикация сделает текст публичным. Подтверди запись в GitHub.",reply_markup=pe_keyboard([("📤 Подтвердить","adm_upload_yes:"+n),("Отмена","adm_cancel:"+n)]))
+        elif action=="adm_upload_yes" and cat in ("global","model") and "candidate" in draft:
+            ok=await prompt_editor.publish(cat,model,draft["candidate"])
+            if ok:
+                await prompt_editor.clear_override(cat,model)
+            await msg.answer("✅ TXT записан и синхронизирован." if ok else "TXT записан, но синхронизация не подтверждена. Локальная версия сохранена.")
+            await admin_show_prompt(msg,uid,cat,model)
+        elif action=="adm_restore" and cat in ("global","model"):
+            await msg.answer("Заменить локальную версию текстом из GitHub?",reply_markup=pe_keyboard([("Подтвердить","adm_restore_yes:"+n),("Отмена","adm_cancel:"+n)]))
+        elif action=="adm_restore_yes" and cat in ("global","model"):
+            if await personality.refresh(True):
+                await prompt_editor.clear_override(cat,model)
+                await admin_show_prompt(msg,uid,cat,model)
+            else:
+                await msg.answer("GitHub недоступен. Локальный текст сохранён.")
+    except Exception:
+        logger.exception("Admin menu action failed: %s",action)
+        await msg.answer("⚠️ Не удалось выполнить действие. Настройки не сбрасывались. Проверь журнал бота.",reply_markup=admin_panel_keyboard())
+
+async def admin_prompt_input(message,uid,mode):
+    draft=admin_drafts.get(uid)
+    if not is_owner(uid) or message.chat.type!="private" or not draft or draft["chat"]!=message.chat.id:
+        return
+    cat=draft["category"]
+    model=draft.get("model","")
+    try:
+        if mode=="admin_prompt_name":
+            await prompt_editor.save(uid,cat,message.text,draft.get("save_text",""))
+            await message.answer("✅ Вариант сохранён.")
+        elif mode=="admin_prompt_text":
+            if cat=="template":
+                await personality.put(0,"templates",draft["key"],personality.capture(message))
+                await message.answer("✅ Шаблон сохранён.",reply_markup=admin_panel_keyboard())
+                return
+            await admin_ui.apply(cat,model,message.text)
+            await message.answer("✅ Промпт сохранён локально. Он действует для всех пользователей.")
+        await admin_show_prompt(message,uid,cat,model)
+    except ValueError as exc:
+        pending_mode[uid]=mode
+        await message.answer(str(exc))
+    except Exception:
+        logger.exception("Admin prompt input failed")
+        pending_mode[uid]=mode
+        await message.answer("⚠️ Ошибка сохранения. Повтори ввод или /cancel.")
+
 @router.callback_query(F.data.startswith("pe_"))
 async def prompt_editor_callback(callback: CallbackQuery):
     uid=callback.from_user.id
@@ -4029,6 +4237,9 @@ async def personality_callback(callback: CallbackQuery):
     if not is_allowed(uid):
         await callback.answer("Нет доступа")
         return
+    if is_owner(uid) and not action.startswith(("pers_custom","pers_list","pers_pick","pers_reset","pers_skip")) and (not callback.message or callback.message.chat.type!="private"):
+        await callback.answer("Только в личном чате.",show_alert=True)
+        return
     ensure_user(uid)
     await callback.answer()
     msg = callback.message
@@ -4036,10 +4247,11 @@ async def personality_callback(callback: CallbackQuery):
         return
     scope = "dialog:" + active_dialog[uid]
     if action == "pers_admin":
-        if not is_owner(uid):
+        if not is_owner(uid) or msg.chat.type!="private":
             return
-        rows = [("Общий TXT-промпт GitHub", "pe_open:global"), ("TXT-промпт текущей модели", "pe_open:model"), ("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ввод ключа", "pers_edit:key_prompt"), ("Гость без ключа", "pers_edit:guest_locked"), ("Ключ активирован", "pers_edit:key_success"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
-        await msg.answer("Личность Исакова. Отправляйте текст с форматированием и Premium Emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows]))
+        pending_mode[uid]=None
+        admin_drafts.pop(uid,None)
+        await msg.answer("🎭 ЛИЧНОСТЬ И ПРОМПТЫ",reply_markup=admin_personality_keyboard())
     elif action == "pers_emoji_add" and is_owner(uid):
         pending_mode[uid] = "pers_emoji_add"
         await msg.answer("Отправьте ровно один Premium Emoji. /cancel — отмена.")
@@ -4061,13 +4273,11 @@ async def personality_callback(callback: CallbackQuery):
             await personality.put(0,"global","system",preset["prompt"])
             await msg.answer("Личность применена.")
     elif action == "pers_sync" and is_owner(uid):
+        status=await msg.answer("🔄 Загружаю конфигурацию GitHub…")
         ok = await personality.refresh(True)
-        await msg.answer("Промпты обновлены." if ok else "Ошибка синхронизации; сохранена последняя рабочая версия.")
+        await status.edit_text("Промпты обновлены." if ok else "Ошибка синхронизации; сохранена последняя рабочая версия.",reply_markup=admin_panel_keyboard())
     elif action == "pers_clear" and is_owner(uid):
-        for k in personality.TEMPLATE_KEYS:
-            await personality.put(0,"templates",k,None)
-        await personality.put(0,"global","system","")
-        await msg.answer("Стандартная личность восстановлена.")
+        await msg.answer("Массовый сброс отключён. Изменяй настройки по отдельности.",reply_markup=admin_panel_keyboard())
     elif action.startswith("pers_edit:") and is_owner(uid):
         key = action.split(":",1)[1]
         if key not in ("system", *personality.TEMPLATE_KEYS):
@@ -4126,6 +4336,10 @@ async def chat_handler(message: Message) -> None:
         return
 
     mode = pending_mode.get(user_id) or ""
+    if mode in ("admin_prompt_text","admin_prompt_name"):
+        pending_mode[user_id]=None
+        await admin_prompt_input(message,user_id,mode)
+        return
     if mode.startswith("pers_"):
         pending_mode[user_id] = None
         if mode in ("pers_editor_text","pers_editor_name"):

@@ -18,7 +18,7 @@ def target(category, dialog):
 
 async def current(uid, dialog, model, category):
     if category in ("model","global"):
-        await personality.refresh()
+        await personality.load_cached()
         if category=="global":
             return await personality.get(0,"prompt_override","global",personality.config.get("system_prompt",{}).get("default",""))
         return await personality.get(0,"prompt_override","model:"+model,personality.model_settings(model).get("prompt",""))
