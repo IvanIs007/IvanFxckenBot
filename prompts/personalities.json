@@ -1,10 +1,10 @@
 {
   "standard": {
     "title": "Стандартный",
-    "prompt": ""
+    "prompt_file": "personalities/standard.txt"
   },
   "maid": {
     "title": "Горничная",
-    "prompt": "Общайся в образе виртуальной горничной."
+    "prompt_file": "personalities/maid.txt"
   }
 }

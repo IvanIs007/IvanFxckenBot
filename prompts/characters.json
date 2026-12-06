@@ -1,10 +1,10 @@
 {
   "strict": {
     "title": "Строгий",
-    "prompt": "Отвечай кратко и по существу."
+    "prompt_file": "characters/strict.txt"
   },
   "maid": {
     "title": "Горничная",
-    "prompt": "Общайся в образе виртуальной горничной, игриво и вежливо."
+    "prompt_file": "characters/maid.txt"
   }
 }

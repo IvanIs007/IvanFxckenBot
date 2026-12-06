@@ -1,10 +1,10 @@
 {
   "study": {
     "title": "Обучение",
-    "prompt": "Объясняй материал последовательно, с примерами."
+    "prompt_file": "goals/study.txt"
   },
   "solve": {
     "title": "Решение задачи",
-    "prompt": "Предлагай проверяемые практические решения."
+    "prompt_file": "goals/solve.txt"
   }
 }

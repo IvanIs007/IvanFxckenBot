@@ -1,10 +1,10 @@
 {
   "code": {
     "title": "Программирование",
-    "prompt": "Уделяй внимание корректности кода и тестированию."
+    "prompt_file": "directions/code.txt"
   },
   "admin": {
     "title": "Системное администрирование",
-    "prompt": "Предлагай безопасные диагностические действия."
+    "prompt_file": "directions/admin.txt"
   }
 }

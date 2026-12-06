@@ -19,24 +19,76 @@ config = {}
 last_check = 0
 lock = asyncio.Lock()
 
+MAX_PROMPT_BYTES = 128 * 1024
+MAX_PROMPT_FILES = 200
+
+def prompt_path(value):
+    # Only relative .txt paths inside prompts/ are accepted.
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.txt", value):
+        raise ValueError("Invalid relative prompt file path")
+    return value
+
+def prompt_text(value):
+    if isinstance(value, list) and all(isinstance(line, str) for line in value):
+        value = "\n".join(value)
+    if not isinstance(value, str) or len(value.encode("utf-8")) > MAX_PROMPT_BYTES:
+        raise ValueError("Invalid or oversized prompt")
+    return value
+
+async def resolve(name, data, read_text):
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object")
+    async def resolve_field(item, key, file_key):
+        if file_key in item:
+            item[key] = prompt_text(await read_text(prompt_path(item[file_key])))
+        else:
+            item[key] = prompt_text(item.get(key, ""))
+        item.pop(file_key, None)
+    if name == "system_prompt":
+        models = data.get("models", {})
+        if not isinstance(models, dict) or not isinstance(data.get("enabled", True), bool):
+            raise ValueError("Invalid system prompt configuration")
+        await resolve_field(data, "default", "default_file")
+        for value in models.values():
+            if not isinstance(value, dict):
+                raise ValueError("Invalid model configuration")
+            await resolve_field(value, "prompt", "prompt_file")
+    else:
+        for key, value in data.items():
+            if not isinstance(value, dict) or not isinstance(value.get("title"), str):
+                raise ValueError("Invalid preset: " + key)
+            await resolve_field(value, "prompt", "prompt_file")
+    return data
+
 def validate(name, data):
+    """Validate a previously resolved snapshot; cache contains text, not paths."""
     if not isinstance(data, dict):
         raise ValueError("Expected JSON object")
     if name == "system_prompt":
-        if not isinstance(data.get("models", {}), dict):
-            raise ValueError("Invalid models")
-        if not isinstance(data.get("enabled", True), bool):
-            raise ValueError("Invalid enabled flag")
+        if not isinstance(data.get("models", {}), dict) or not isinstance(data.get("enabled", True), bool):
+            raise ValueError("Invalid system configuration")
+        prompt_text(data.get("default", ""))
+        if "default_file" in data:
+            raise ValueError("Unresolved default file")
         for value in data.get("models", {}).values():
-            if not isinstance(value, dict) or not isinstance(value.get("prompt", ""), str):
-                raise ValueError("Invalid model prompt")
-        if not isinstance(data.get("default", ""), str):
-            raise ValueError("Invalid default")
+            if not isinstance(value, dict) or "prompt_file" in value or not isinstance(value.get("prompt", ""), str):
+                raise ValueError("Invalid cached model prompt")
+            prompt_text(value.get("prompt", ""))
     else:
         for key, value in data.items():
-            if not isinstance(value, dict) or not isinstance(value.get("title"), str) or not isinstance(value.get("prompt"), str):
-                raise ValueError("Invalid preset: " + key)
+            if not isinstance(value, dict) or not isinstance(value.get("title"), str) or not isinstance(value.get("prompt"), str) or "prompt_file" in value:
+                raise ValueError("Invalid cached preset: " + key)
+            prompt_text(value["prompt"])
     return data
+
+async def read_local_prompt(path):
+    path = prompt_path(path)
+    target = ROOT / path
+    if not target.resolve().is_relative_to(ROOT.resolve()):
+        raise ValueError("Prompt file outside directory")
+    if target.stat().st_size > MAX_PROMPT_BYTES:
+        raise ValueError("Prompt file too large")
+    return target.read_text(encoding="utf-8-sig")
 
 async def refresh(force=False):
     global last_check
@@ -44,7 +96,7 @@ async def refresh(force=False):
         if not config:
             for name in NAMES:
                 try:
-                    config[name] = validate(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")))
+                    config[name] = await resolve(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")), read_local_prompt)
                 except (OSError, ValueError, TypeError):
                     log.exception("Invalid bundled prompt file: %s.json; using safe defaults", name)
                     config[name] = {}
@@ -59,25 +111,46 @@ async def refresh(force=False):
                                 log.warning("Invalid cached prompt: %s.json", name)
             except Exception:
                 log.exception("Cannot load cached prompts; using bundled configuration")
-        if not force and time.monotonic() - last_check < 60 and last_check:
+        if not force and last_check and time.monotonic() - last_check < 60:
             return True
         last_check = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=5) as client:
-                results = await asyncio.gather(*(client.get(BASE + n + ".json", headers={"Cache-Control": "no-cache"}) for n in NAMES))
-            candidate = {}
-            for name, response in zip(NAMES, results):
-                response.raise_for_status()
-                try:
-                    candidate[name] = validate(name, response.json())
-                except (ValueError, TypeError):
-                    log.exception("Invalid remote prompt file: %s.json", name)
-                    raise
-            await put(0, "github", "config", candidate)
+            async with httpx.AsyncClient(timeout=10) as client:
+                # Read a single commit snapshot, so JSON and TXT cannot come from
+                # different commits while an owner is editing the repository.
+                head = await client.get("https://api.github.com/repos/IvanIs007/IvanFxckenBot/commits/local-server", headers={"Accept":"application/vnd.github+json","Cache-Control":"no-cache"})
+                head.raise_for_status()
+                sha = head.json()["sha"]
+                if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                    raise ValueError("Invalid GitHub commit")
+                base = BASE.replace("/local-server/", "/" + sha + "/")
+                seen = {}
+                async def read_remote(path):
+                    path = prompt_path(path)
+                    if path not in seen:
+                        if len(seen) >= MAX_PROMPT_FILES:
+                            raise ValueError("Too many prompt files")
+                        response = await client.get(base + path)
+                        response.raise_for_status()
+                        if len(response.content) > MAX_PROMPT_BYTES:
+                            raise ValueError("Prompt file too large")
+                        seen[path] = response.content.decode("utf-8-sig")
+                    return seen[path]
+                results = await asyncio.gather(*(client.get(base + n + ".json") for n in NAMES))
+                candidate = {}
+                for name, response in zip(NAMES, results):
+                    response.raise_for_status()
+                    try:
+                        candidate[name] = await resolve(name, response.json(), read_remote)
+                    except (ValueError, TypeError, httpx.HTTPError):
+                        log.exception("Invalid remote prompt configuration: %s.json", name)
+                        raise
+            if storage.pool is not None:
+                await put(0, "github", "config", candidate)
             config.update(candidate)
             return True
         except Exception:
-            log.warning("Prompt sync failed; retaining last valid configuration")
+            log.exception("Prompt sync failed; retaining last valid configuration")
             return False
 
 async def get(uid, scope, key, default=None):

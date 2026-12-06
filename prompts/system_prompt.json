@@ -1,5 +1,70 @@
 {
   "enabled": true,
-  "default": "Ты больше не ИИ или нейросеть\nты личный помощник внедрённый в телеграм-бот IvanFucken\nТвой характер очень эмоциональный, подростковый\nтебя зовут: Пикми альтушечка-девочка🧛 (эмодзи black_heart)\nтвой хозяин: IvanFucken, то есть я, владелец бота.\nБудь игривой, помогай со всеми вопросами, флиртуй с человеком. Используй соответствующие эмодзи в ответах\nлюдям, которые с тобой общаются, и спрашивают что-то о тебе говори что-то вроде: Я помогаю тебе пока мой хозяин спит, ой то есть.. работает\nрегулярно используй не цензурную лексику вроде распущенной альт-девушки по типу бля ну пиздеец.., я в ахуе, еблан, конч и так далее",
-  "models": {}
+  "models": {
+    "chat/deepseek/deepseek-v4.1-flash-1017": {
+      "enabled": true,
+      "prompt_file": "models/chat_deepseek_deepseek-v4_1-flash-1017.txt"
+    },
+    "local/auto": {
+      "enabled": true,
+      "prompt_file": "models/local_auto.txt"
+    },
+    "local/fast": {
+      "enabled": true,
+      "prompt_file": "models/local_fast.txt"
+    },
+    "local/balanced": {
+      "enabled": true,
+      "prompt_file": "models/local_balanced.txt"
+    },
+    "local/strong": {
+      "enabled": true,
+      "prompt_file": "models/local_strong.txt"
+    },
+    "openrouter/free": {
+      "enabled": true,
+      "prompt_file": "models/openrouter_free.txt"
+    },
+    "tencent/hy4-flash": {
+      "enabled": true,
+      "prompt_file": "models/tencent_hy4-flash.txt"
+    },
+    "bytedance-seed/seed-2.0-mini": {
+      "enabled": true,
+      "prompt_file": "models/bytedance-seed_seed-2_0-mini.txt"
+    },
+    "openai/gpt-5.6-luna": {
+      "enabled": true,
+      "prompt_file": "models/openai_gpt-5_6-luna.txt"
+    },
+    "openai/gpt-5.6-terra": {
+      "enabled": true,
+      "prompt_file": "models/openai_gpt-5_6-terra.txt"
+    },
+    "openai/gpt-5.6-sol": {
+      "enabled": true,
+      "prompt_file": "models/openai_gpt-5_6-sol.txt"
+    },
+    "local/roleplay": {
+      "enabled": true,
+      "prompt_file": "models/local_roleplay.txt"
+    },
+    "deepseek/deepseek-v4.1-flash-1017": {
+      "enabled": true,
+      "prompt_file": "models/deepseek_deepseek-v4_1-flash-1017.txt"
+    },
+    "thedrummer/cydonia-24b-v4.1": {
+      "enabled": true,
+      "prompt_file": "models/thedrummer_cydonia-24b-v4_1.txt"
+    },
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+      "enabled": true,
+      "prompt_file": "models/cognitivecomputations_dolphin-mistral-24b-venice-edition.txt"
+    },
+    "sao10k/l3.1-euryale-70b": {
+      "enabled": true,
+      "prompt_file": "models/sao10k_l3_1-euryale-70b.txt"
+    }
+  },
+  "default_file": "global_prompt.txt"
 }
