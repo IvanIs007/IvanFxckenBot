@@ -34,6 +34,8 @@ class GuestAccessTest(unittest.TestCase):
         self.assertEqual(normal.removeprefix("chat/"), rp)
         self.assertIsNone(main.roleplay_config(normal))
         self.assertIsNotNone(main.roleplay_config(rp))
+        self.assertIn(normal, main.guest_model_ids())
+        self.assertIn(rp, main.guest_model_ids())
 
     def test_owner(self):
         self.assertTrue(main.user_has_model(main.ALLOWED_TELEGRAM_ID,main.IMAGE_MODEL))

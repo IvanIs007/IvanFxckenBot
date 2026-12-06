@@ -153,6 +153,11 @@ MODEL_OPTIONS = {
     },
 }
 
+# A removed or mistyped default must not route to a roleplay or arbitrary model.
+if DEFAULT_MODEL not in {item["model"] for item in MODEL_OPTIONS.values()}:
+    logger.warning("Unknown ordinary default model %s; selecting an available model", DEFAULT_MODEL)
+    DEFAULT_MODEL = MODEL_OPTIONS.get("deepseek", next(iter(MODEL_OPTIONS.values())))["model"]
+
 RP_MODEL_OPTIONS = {
     "qwen_roleplay": {
         "title": "🎭 Qwen Roleplay 8B · локальная (стиль из OpenRouter)",

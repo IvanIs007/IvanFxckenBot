@@ -169,3 +169,14 @@ Render автоматически предоставляет `RENDER_EXTERNAL_UR
 - `/clear` также очищает визуальный контекст. Новый диалог не наследует его от предыдущего.
 - Тесты: `python3 -m unittest -v test_visual_memory.py` (зависимости не нужны), а тесты для Pillow/Ollama: `docker compose exec -T isakov-bot python - < test_attachments_vision.py`.
 - Это повышение привязки к исходным фактам, а не гарантия безошибочного чтения мелкого текста или вычислений. При сомнениях нужна повторная проверка изображения.
+
+
+## Ordinary DeepSeek and editing the model menu
+
+The default ordinary chat model is DeepSeek V4.1 Flash. Its internal ID is `chat/deepseek/deepseek-v4.1-flash-1017`; OpenRouter receives `deepseek/deepseek-v4.1-flash-1017`. The `chat/` prefix separates ordinary and roleplay modes that use the same provider model. Both remain available. On a bot restart or /start, the selected model returns to the ordinary default; previous conversation history and documents are retained. For new guests the same default is applied after key activation.
+
+To add or remove a text model, edit the `MODEL_OPTIONS` dictionary in `main.py` on `local-server`. Each entry has a unique menu key, title, model identifier, tier (cheap, medium or expensive), and input/output USD per million tokens. If the same provider model is present in `RP_MODEL_OPTIONS`, use the `chat/` prefix for the ordinary model. Verify the provider identifier and pricing in OpenRouter before deployment. Do not remove the last ordinary model. Existing activated guests automatically get access to new ordinary and roleplay entries. Media generation remains owner-only.
+
+For Docker Compose, set `ISAKOV_START_MODEL` in the local `.env` file to change the default without editing Python, then recreate the bot container. A missing or invalid ordinary default falls back to DeepSeek if available, otherwise the first ordinary entry. For a non-Compose launch, the Python process reads `DEFAULT_MODEL` instead. Do not commit the real .env file or API keys.
+
+After changing Python menus, pull the branch, rebuild only isakov-bot, run `python -m unittest -v test_guest_access` in the rebuilt container, then start the bot. Changing only the default via .env needs recreation, not a rebuild. Selecting an OpenRouter model sends chat content and relevant document excerpts to the cloud provider; select local Qwen before handling files that must stay local.
