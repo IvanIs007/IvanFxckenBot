@@ -20,6 +20,7 @@ async def connect():
         min_size=1, max_size=3,
     )
     async with pool.acquire() as con:
+        await con.execute("""CREATE TABLE IF NOT EXISTS guest_keys (id BIGSERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, redeemed_by BIGINT, revoked BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
         await con.execute("""CREATE TABLE IF NOT EXISTS personality_settings (owner_id BIGINT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, PRIMARY KEY(owner_id,scope,key))""")
         await con.execute("""
             CREATE TABLE IF NOT EXISTS bot_user_state (
@@ -737,6 +738,7 @@ async def set_dev_proposal_status(owner_id: int, proposal_id: int, status: str) 
 
 async def load(main):
     async with pool.acquire() as con:
+        main.guest_users.update(r["redeemed_by"] for r in await con.fetch("SELECT DISTINCT redeemed_by FROM guest_keys WHERE NOT revoked AND redeemed_by IS NOT NULL"))
         rows = await con.fetch("""
             SELECT c.telegram_user_id, c.dialog_key, m.role, m.content
             FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
@@ -816,3 +818,20 @@ class PersistenceMiddleware(BaseMiddleware):
             return await handler(event, data)
         finally:
             await save(self.main)
+
+async def create_guest_key(code):
+    await pool.execute("INSERT INTO guest_keys(code) VALUES($1)",code)
+
+async def redeem_guest_key(code, uid):
+    if len(code)>150:
+        return False
+    return await pool.fetchval("UPDATE guest_keys SET redeemed_by=$2 WHERE code=$1 AND NOT revoked AND (redeemed_by IS NULL OR redeemed_by=$2) RETURNING id",code,uid) is not None
+
+async def list_guest_keys():
+    return await pool.fetch("SELECT id,code,redeemed_by,revoked FROM guest_keys ORDER BY id DESC LIMIT 20")
+
+async def revoke_guest_key(key_id):
+    return await pool.fetchval("UPDATE guest_keys SET revoked=TRUE WHERE id=$1 RETURNING redeemed_by",key_id)
+
+async def has_guest_access(uid):
+    return await pool.fetchval("SELECT EXISTS(SELECT 1 FROM guest_keys WHERE redeemed_by=$1 AND NOT revoked)",uid)

@@ -239,7 +239,8 @@ rename_drafts: Dict[int, str] = {}
 
 # Access-control state. Owner always has full access.
 # Guest keys and redeemed grants currently live in RAM together with dialogs.
-access_keys: Dict[str, dict] = {}
+guest_users: set[int] = set()
+key_attempts: Dict[int, list[float]] = {}
 user_model_access: Dict[int, set[str]] = {}
 admin_key_drafts: Dict[int, str] = {}
 
@@ -251,7 +252,7 @@ def is_owner(user_id: int | None) -> bool:
 def is_allowed(user_id: int | None) -> bool:
     if user_id is None:
         return False
-    return is_owner(user_id) or bool(user_model_access.get(user_id))
+    return is_owner(user_id) or user_id in guest_users
 
 
 def all_access_models() -> Dict[str, dict]:
@@ -284,16 +285,20 @@ def access_model_id(access_key: str) -> str | None:
 def user_has_model(user_id: int, model_id: str) -> bool:
     if is_owner(user_id):
         return True
-    return model_id in user_model_access.get(user_id, set())
+    return user_id in guest_users and model_id not in {IMAGE_MODEL, *(item["model"] for item in VIDEO_MODELS.values())} and model_id in guest_model_ids()
 
 
 def guest_has_any_access(user_id: int) -> bool:
-    return bool(user_model_access.get(user_id))
+    return user_id in guest_users
+
+
+def guest_model_ids() -> set[str]:
+    return {item["model"] for item in MODEL_OPTIONS.values()} | {item["model"] for item in RP_MODEL_OPTIONS.values()} | {STT_MODEL}
 
 
 def generate_access_code() -> str:
-    # Human-friendly enough to paste, but not guessable in practice.
-    return "ISK-" + secrets.token_urlsafe(18).replace("_", "").replace("-", "").upper()[:24]
+    words = ("sex", "condom", "dick", "penis", "banana", "pickle", "potato", "boobs", "butt", "sausage", "goose", "noodle", "toilet", "clown", "waffle", "donut", "hamster", "fart", "cheese", "monkey", "cucumber", "bacon", "muffin", "pudding", "sock", "duck", "beans", "pancake", "onion", "taco", "walrus", "goblin")
+    return "".join(secrets.choice(words) for _ in range(5)) + f"{secrets.randbelow(10000):04d}" + secrets.token_hex(4)
 
 
 def ensure_user(user_id: int) -> None:
@@ -305,8 +310,7 @@ def ensure_user(user_id: int) -> None:
     if is_owner(user_id):
         selected_model[user_id] = DEFAULT_MODEL
     else:
-        granted = list(user_model_access.get(user_id, set()))
-        selected_model[user_id] = granted[0] if granted else DEFAULT_MODEL or "openrouter/free"
+        selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
     pending_mode[user_id] = None
     dialog_summaries[user_id] = {"Диалог 1": ""}
     music_downloads[user_id] = {}
@@ -403,6 +407,8 @@ def main_keyboard(user_id: int | None = None) -> ReplyKeyboardMarkup:
     ]
     if is_owner(user_id):
         rows.append([KeyboardButton(text="🔐 Админ-панель")])
+    else:
+        rows = [row for row in rows if not any(b.text in ("🖼 Генерация изображений", "🎬 Генерация видео") for b in row)]
 
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
@@ -2010,6 +2016,8 @@ async def wait_video_job(polling_url: str, timeout_seconds: int = 900) -> dict:
 
 
 async def generate_video_and_send(message: Message, user_id: int, draft: dict) -> None:
+    if not is_owner(user_id):
+        return
     model_key = draft["model_key"]
     item = VIDEO_MODELS[model_key]
     duration = int(draft["duration"])
@@ -2076,7 +2084,7 @@ async def generate_video_and_send(message: Message, user_id: int, draft: dict) -
 
 async def start_image_mode(message: Message, user_id: int) -> None:
     if not user_has_model(user_id, IMAGE_MODEL):
-        await message.answer("🔒 У вас нет ключа доступа к модели генерации изображений.")
+        await message.answer("🔒 Генерация изображений доступна только владельцу.")
         return
     pending_mode[user_id] = "image_prompt"
     await message.answer(
@@ -2088,6 +2096,9 @@ async def start_image_mode(message: Message, user_id: int) -> None:
 
 
 async def generate_and_send_image(message: Message, prompt: str) -> None:
+    if not is_owner(message.from_user.id if message.from_user else None):
+        await message.answer("🔒 Генерация изображений доступна только владельцу.")
+        return
     status = await personality.template(message, "image", "🖼 Генерирую изображение…")
 
     try:
@@ -2117,7 +2128,7 @@ async def start_handler(message: Message) -> None:
         return
 
     if not is_allowed(user_id):
-        await message.answer(
+        await personality.template(message, "guest_locked",
             "🔒 Доступ к моделям закрыт.\n\n"
             "Нажми «🔑 Ввести ключ доступа» и отправь ключ, который выдал администратор.",
             reply_markup=locked_keyboard(),
@@ -2176,7 +2187,7 @@ async def status_handler(message: Message) -> None:
         "Локальный ИИ: Ollama / Qwen 0.6B, 4B, 8B\n"
         "Облачный ИИ: OpenRouter (при выборе или резервном вызове)\n"
         "Хранилище: PostgreSQL (диалоги и резюме); "
-        "ключи доступа и временное состояние — RAM"
+        "гостевые ключи — PostgreSQL; временные режимы — RAM"
     )
 
 
@@ -2364,10 +2375,7 @@ async def access_key_prompt_handler(message: Message) -> None:
         return
 
     pending_mode[user_id] = "access_key"
-    await message.answer(
-        "🔑 Отправь ключ доступа одним сообщением.\n"
-        "После активации откроется модель, для которой администратор создал этот ключ."
-    )
+    await personality.template(message, "key_prompt", "🔑 Отправь гостевой ключ одним сообщением.\nПосле активации доступны все модели общения, кроме генерации изображений и видео.")
 
 
 @router.message(Command("admin"))
@@ -2611,70 +2619,57 @@ async def developer_action_handler(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "admin_create_key")
 async def admin_create_key_handler(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
+        await callback.answer("Нет доступа")
         return
-
-    await callback.answer()
-    if callback.message:
-        await callback.message.edit_text(
-            "Выбери модель, доступ к которой будет выдавать новый ключ:",
-            reply_markup=admin_models_keyboard(),
-        )
-
-
-@router.callback_query(F.data.startswith("admin_grant:"))
-async def admin_grant_model_handler(callback: CallbackQuery) -> None:
-    if not is_owner(callback.from_user.id):
-        return
-
-    access_key = callback.data.split(":", 1)[1]
-    item = all_access_models().get(access_key)
-    if not item:
-        await callback.answer("Модель не найдена", show_alert=True)
-        return
-
     code = generate_access_code()
-    access_keys[code] = {
-        "access_key": access_key,
-        "model_id": item["model"],
-        "title": item["title"],
-        "created_by": callback.from_user.id,
-        "redeemed_by": None,
-    }
-
+    await storage.create_guest_key(code)
     await callback.answer("Ключ создан")
     if callback.message:
         await callback.message.edit_text(
-            f"🔑 Новый ключ доступа\n\n"
-            f"Модель: {item['title']}\n"
-            f"Ключ: <code>{code}</code>\n\n"
-            "Ключ одноразовый: первый пользователь, который его активирует, "
-            "получит постоянный доступ к этой модели в текущем хранилище бота.",
-            parse_mode="HTML",
-            reply_markup=admin_panel_keyboard(),
+            f"🔑 Гостевой ключ\n\n<code>{code}</code>\n\n"
+            "Одноразовый ключ: привязывается к Telegram ID первого гостя. "
+            "Доступны все модели общения, голос, фото для анализа и документы. "
+            "Генерация изображений и видео только владельцу.",
+            parse_mode="HTML", reply_markup=admin_panel_keyboard(),
         )
 
+@router.callback_query(F.data.startswith("admin_grant:"))
+async def obsolete_model_key(callback: CallbackQuery):
+    await callback.answer("Старое меню. Создайте новый гостевой ключ через админ-панель.", show_alert=True)
 
 @router.callback_query(F.data == "admin_list_keys")
 async def admin_list_keys_handler(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
         return
-
     await callback.answer()
-    if not access_keys:
-        text = "📋 Ключей пока нет."
-    else:
-        lines = ["📋 Ключи доступа:", ""]
-        for code, info in list(access_keys.items())[-20:]:
-            state = (
-                f"использован Telegram ID {info['redeemed_by']}"
-                if info.get("redeemed_by")
-                else "свободен"
-            )
-            lines.append(f"• {code} — {info['title']} — {state}")
-        text = "\n".join(lines)
-
+    rows = await storage.list_guest_keys()
+    lines = ["📋 Последние 20 гостевых ключей:"]
+    buttons = []
+    for row in rows:
+        state = "отозван" if row["revoked"] else (f"Telegram ID {row['redeemed_by']}" if row["redeemed_by"] else "свободен")
+        lines.append(f"{row['code']} — {state}")
+        if not row["revoked"]:
+            buttons.append([InlineKeyboardButton(text=f"Отозвать: {row['code'][:20]}", callback_data=f"guest_revoke:{row['id']}")])
+    buttons.append([InlineKeyboardButton(text="➕ Создать ключ",callback_data="admin_create_key")])
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=admin_panel_keyboard())
+        await callback.message.edit_text("\n".join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+@router.callback_query(F.data.startswith("guest_revoke:"))
+async def revoke_guest_key(callback: CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        return
+    try:
+        key_id = int(callback.data.split(":",1)[1])
+    except ValueError:
+        await callback.answer("Неверный ключ")
+        return
+    uid = await storage.revoke_guest_key(key_id)
+    if uid is not None and not await storage.has_guest_access(uid):
+        guest_users.discard(uid)
+        pending_mode[uid] = None
+    await callback.answer("Ключ отозван")
+    if callback.message:
+        await callback.message.answer("Доступ по ключу отозван.",reply_markup=admin_panel_keyboard())
 
 
 @router.message(Command("model"))
@@ -2960,7 +2955,7 @@ async def video_menu_handler(message: Message) -> None:
         user_has_model(user_id, item["model"]) for item in VIDEO_MODELS.values()
     )
     if not available_video:
-        await message.answer("🔒 У вас нет ключа доступа к моделям генерации видео.")
+        await message.answer("🔒 Генерация видео доступна только владельцу.")
         return
     await message.answer(
         "🎬 Выбери видеомодель. Затем выберешь длительность, напишешь промпт "
@@ -3036,7 +3031,8 @@ async def video_duration_handler(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "video_confirm")
 async def video_confirm_handler(callback: CallbackQuery) -> None:
-    if not is_allowed(callback.from_user.id):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("Только владелец",show_alert=True)
         return
 
     user_id = callback.from_user.id
@@ -3092,7 +3088,7 @@ async def image_mode_handler(message: Message, command: CommandObject | None = N
 
     ensure_user(user_id)
     if not user_has_model(user_id, IMAGE_MODEL):
-        await message.answer("🔒 У вас нет ключа доступа к модели генерации изображений.")
+        await message.answer("🔒 Генерация изображений доступна только владельцу.")
         return
 
     args = (command.args or "").strip() if command else ""
@@ -3646,7 +3642,7 @@ async def personality_callback(callback: CallbackQuery):
     if action == "pers_admin":
         if not is_owner(uid):
             return
-        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
+        rows = [("Системный промпт Исакова", "pers_edit:system"), ("Приветствие владельца", "pers_edit:owner_greeting"), ("Приветствие гостя", "pers_edit:guest_greeting"), ("Ввод ключа", "pers_edit:key_prompt"), ("Гость без ключа", "pers_edit:guest_locked"), ("Ключ активирован", "pers_edit:key_success"), ("Ожидание", "pers_edit:waiting"), ("Новый диалог", "pers_edit:new_dialog"), ("Чтение документа", "pers_edit:document"), ("Анализ фото", "pers_edit:vision"), ("Генерация изображения", "pers_edit:image"), ("Распознавание голоса", "pers_edit:voice"), ("Добавить Premium Emoji", "pers_emoji_add"), ("Библиотека Emoji", "pers_emoji_list"), ("Профили личности", "pers_profiles"), ("Синхронизация GitHub", "pers_sync"), ("Сброс шаблона/личности", "pers_clear")]
         await msg.answer("Личность Исакова. Отправляйте текст с форматированием и Premium Emoji.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=c)] for t,c in rows]))
     elif action == "pers_emoji_add" and is_owner(uid):
         pending_mode[uid] = "pers_emoji_add"
@@ -3722,7 +3718,7 @@ async def chat_handler(message: Message) -> None:
 
     text = (message.text or "").strip()
     if pending_mode.get(user_id) != "access_key" and not is_allowed(user_id):
-        await message.answer(
+        await personality.template(message, "guest_locked",
             "🔒 У вас нет доступа. Нажмите «🔑 Ввести ключ доступа».",
             reply_markup=locked_keyboard(),
         )
@@ -3797,40 +3793,24 @@ async def chat_handler(message: Message) -> None:
         return
 
     if pending_mode.get(user_id) == "access_key":
+        import time
+        now = time.monotonic()
+        attempts = [t for t in key_attempts.get(user_id, []) if now-t < 300]
+        if len(attempts) >= 5:
+            await message.answer("Слишком много попыток. Повторите через 5 минут.")
+            return
+        attempts.append(now)
+        key_attempts[user_id] = attempts
+        if not await storage.redeem_guest_key(text.strip().lower(), user_id):
+            await message.answer("Ключ неверен, отозван или уже использован. Попробуйте снова.")
+            return
         pending_mode[user_id] = None
-        code = text.strip().upper()
-        info = access_keys.get(code)
-
-        if not info:
-            await message.answer(
-                "❌ Такой ключ не найден. Проверь символы и попробуй снова.",
-                reply_markup=locked_keyboard() if not is_allowed(user_id) else main_keyboard(user_id),
-            )
-            return
-
-        redeemed_by = info.get("redeemed_by")
-        if redeemed_by is not None and redeemed_by != user_id:
-            await message.answer(
-                "❌ Этот ключ уже использован другим пользователем.",
-                reply_markup=locked_keyboard() if not is_allowed(user_id) else main_keyboard(user_id),
-            )
-            return
-
-        model_id = info["model_id"]
-        user_model_access.setdefault(user_id, set()).add(model_id)
-        info["redeemed_by"] = user_id
-
-        # Create normal per-user state only after the first valid grant.
-        if user_id not in dialogs:
-            ensure_user(user_id)
-        selected_model[user_id] = model_id
-
-        await message.answer(
-            f"✅ Ключ активирован.\n"
-            f"Открыта модель: {info['title']}\n\n"
-            "Она сразу выбрана как текущая. Другие модели требуют собственный ключ доступа.",
-            reply_markup=main_keyboard(user_id),
-        )
+        key_attempts.pop(user_id, None)
+        guest_users.add(user_id)
+        ensure_user(user_id)
+        if not user_has_model(user_id, selected_model[user_id]):
+            selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
+        await personality.template(message, "key_success", "✅ Гостевой доступ активирован. Все модели общения доступны. Генерация фото и видео только владельцу.", reply_markup=main_keyboard(user_id))
         return
 
     dev_mode = pending_mode.get(user_id)

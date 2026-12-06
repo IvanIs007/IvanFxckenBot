@@ -13,7 +13,7 @@ from aiogram.types import MessageEntity
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).parent / "prompts"
 NAMES = ("system_prompt", "characters", "goals", "directions", "roleplay", "personalities", "emoji")
-TEMPLATE_KEYS = ("owner_greeting","guest_greeting","waiting","new_dialog","document","vision","image","voice")
+TEMPLATE_KEYS = ("owner_greeting","guest_greeting","waiting","new_dialog","document","vision","image","voice","key_prompt","guest_locked","key_success")
 BASE = "https://raw.githubusercontent.com/IvanIs007/IvanFxckenBot/local-server/prompts/"
 config = {}
 last_check = 0
