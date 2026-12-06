@@ -1842,9 +1842,12 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                     )
         except Exception:
             logger.exception("Document retrieval failed")
-    if not doc_mode and not document_context:
-        system_prompt = await personality.compose(system_prompt, user_id, name, model_id, bool(rp_cfg))
     status = await personality.template(message, "waiting", "Думаю…")
+    if not doc_mode and not document_context:
+        try:
+            system_prompt = await personality.compose(system_prompt, user_id, name, model_id, bool(rp_cfg))
+        except Exception:
+            logger.exception("Personality configuration failed; using base system prompt")
 
     try:
         request_history = history

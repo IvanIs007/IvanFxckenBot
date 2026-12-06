@@ -25,6 +25,8 @@ def validate(name, data):
     if name == "system_prompt":
         if not isinstance(data.get("models", {}), dict):
             raise ValueError("Invalid models")
+        if not isinstance(data.get("enabled", True), bool):
+            raise ValueError("Invalid enabled flag")
         for value in data.get("models", {}).values():
             if not isinstance(value, dict) or not isinstance(value.get("prompt", ""), str):
                 raise ValueError("Invalid model prompt")
@@ -41,14 +43,22 @@ async def refresh(force=False):
     async with lock:
         if not config:
             for name in NAMES:
-                config[name] = validate(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")))
-            cached = await get(0, "github", "config", {})
-            for name, value in cached.items():
-                if name in NAMES:
-                    try:
-                        config[name] = validate(name, value)
-                    except ValueError:
-                        pass
+                try:
+                    config[name] = validate(name, json.loads((ROOT / (name + ".json")).read_text(encoding="utf-8")))
+                except (OSError, ValueError, TypeError):
+                    log.exception("Invalid bundled prompt file: %s.json; using safe defaults", name)
+                    config[name] = {}
+            try:
+                cached = await get(0, "github", "config", {})
+                if isinstance(cached, dict):
+                    for name, value in cached.items():
+                        if name in NAMES:
+                            try:
+                                config[name] = validate(name, value)
+                            except (ValueError, TypeError):
+                                log.warning("Invalid cached prompt: %s.json", name)
+            except Exception:
+                log.exception("Cannot load cached prompts; using bundled configuration")
         if not force and time.monotonic() - last_check < 60 and last_check:
             return True
         last_check = time.monotonic()
@@ -58,7 +68,11 @@ async def refresh(force=False):
             candidate = {}
             for name, response in zip(NAMES, results):
                 response.raise_for_status()
-                candidate[name] = validate(name, response.json())
+                try:
+                    candidate[name] = validate(name, response.json())
+                except (ValueError, TypeError):
+                    log.exception("Invalid remote prompt file: %s.json", name)
+                    raise
             await put(0, "github", "config", candidate)
             config.update(candidate)
             return True
@@ -112,8 +126,12 @@ async def compose(base, uid, dialog, model, roleplay=False):
     return "\n\n".join(p for p in parts if p)
 
 async def template(message, key, fallback, **kwargs):
-    item = await get(0, "templates", key)
-    if not item:
+    try:
+        item = await get(0, "templates", key)
+    except Exception:
+        log.exception("Cannot load template %s; using default", key)
+        item = None
+    if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"]:
         return await message.answer(fallback, **kwargs)
     try:
         return await message.answer(item["text"], entities=[MessageEntity.model_validate(e) for e in item["entities"]], parse_mode=None, **kwargs)
