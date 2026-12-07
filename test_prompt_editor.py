@@ -60,3 +60,16 @@ class SharedPromptTests(unittest.IsolatedAsyncioTestCase):
             result=await personality.compose("BASE",43,"A","x")
             self.assertIn("TXT",result)
             self.assertIn("IDENTITY",result)
+
+class VerifiedRelationshipTests(unittest.TestCase):
+    def test_owner(self):
+        value=personality.verified_relationship(True)
+        self.assertIn("ВЛАДЕЛЕЦ (OWNER)",value)
+        self.assertNotIn("ГОСТЬ (GUEST)",value)
+    def test_guest(self):
+        value=personality.verified_relationship(False)
+        self.assertIn("ГОСТЬ (GUEST)",value)
+        self.assertIn("по умолчанию не называй",value)
+        self.assertIn("сам этот гость явно попросил",value)
+        self.assertIn("не как признание реального владения",value)
+        self.assertNotIn("ВЛАДЕЛЕЦ (OWNER)",value)

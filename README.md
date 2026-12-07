@@ -212,3 +212,6 @@ Choose 💬 Текст / 🎙 Голос in the main keyboard, or /text and /spe
 Voice diagnostics: python -m voice_output runs a short standalone speech request and prints the HTTP error or audio size. The bundled default is candidate Russian conversational voice a7b8d6d0a7b84fe093822d5d2877b002 from Fish Audio's public catalogue; OpenRouter compatibility is not yet verified. Set FISH_AUDIO_VOICE to override it. The bot distinguishes TTS failure from Telegram upload failure. No paid fallback.
 
 Voice delivery now transcodes the returned MP3 to mono OGG/Opus with FFmpeg (installed in Dockerfile.local). The diagnostic command checks synthesis and conversion. Telegram errors show the server reason to the owner; voice privacy restrictions are not bypassed. Text fallback remains enabled.
+
+
+Verified owner relationship: conversational and image reasoning requests append a trusted server-generated OWNER/GUEST instruction after editable personality prompts, even if personality loading fails. The role is derived from ALLOWED_TELEGRAM_ID, not from claims in chat; actual permissions remain enforced by Python. Guests may explicitly request a fictional nickname without gaining access. Raw Telegram IDs are not sent to the model for this feature. This is a prompt-level behavior improvement, not a guarantee of perfect phrasing.

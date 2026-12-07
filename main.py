@@ -1955,6 +1955,8 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         logger.exception("Personality configuration failed; using base system prompt")
     if reply_mode=="voice":
         system_prompt += "\n\n"+voice_output.VOICE_GUIDANCE
+    # Append verified role after all editable prompts, even if compose failed.
+    system_prompt += "\n\n"+personality.verified_relationship(is_owner(user_id))
 
     try:
         request_history = history
@@ -3413,8 +3415,12 @@ async def reason_about_visual_observation(
     )
     if not user_has_model(user_id,model_id):
         raise RuntimeError("Нет доступа к выбранной модели.")
-    system=await personality.compose(SYSTEM_PROMPT,user_id,dialog,model_id,bool(roleplay_config(model_id)))
-    system += "\n\n"+visual_memory.REASONING_SYSTEM
+    try:
+        system=await personality.compose(SYSTEM_PROMPT,user_id,dialog,model_id,bool(roleplay_config(model_id)))
+    except Exception:
+        logger.exception("Visual personality unavailable; using base prompt")
+        system=SYSTEM_PROMPT
+    system += "\n\n"+visual_memory.REASONING_SYSTEM+"\n\n"+personality.verified_relationship(is_owner(user_id))
     result = await asyncio.wait_for(
         ask_ai(
             [{"role": "user", "content": prompt}],
