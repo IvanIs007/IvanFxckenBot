@@ -28,6 +28,8 @@ async def connect():
             id INTEGER PRIMARY KEY CHECK(id=1), file_id TEXT, attempted_at TIMESTAMPTZ
         )""")
         await con.execute("INSERT INTO guest_welcome_state(id) VALUES(1) ON CONFLICT DO NOTHING")
+        await con.execute("ALTER TABLE guest_welcome_state ADD COLUMN IF NOT EXISTS audio_version INTEGER NOT NULL DEFAULT 1")
+        await con.execute("UPDATE guest_welcome_state SET file_id=NULL,attempted_at=NULL,audio_version=2 WHERE id=1 AND audio_version<2")
         await con.execute("""CREATE TABLE IF NOT EXISTS telegram_profiles (
             telegram_user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
             username TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
