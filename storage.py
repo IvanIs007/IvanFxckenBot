@@ -932,14 +932,12 @@ async def delete_dialog_context(uid,name):
 
 
 async def claim_guest_welcome(uid,limit=100):
-    """Atomically reserve one welcome per new account; fail closed at the cap."""
+    """Atomically reserve one welcome per guest account, including existing guests."""
     if pool is None or limit<=0:
         return False
     async with pool.acquire() as con:
         async with con.transaction():
             await con.fetchval("SELECT id FROM guest_welcome_state WHERE id=1 FOR UPDATE")
-            if await con.fetchval("SELECT EXISTS(SELECT 1 FROM guest_keys WHERE redeemed_by=$1)",uid):
-                return False
             if await con.fetchval("SELECT COUNT(*) FROM guest_welcome_claims")>=limit:
                 return False
             return await con.fetchval("""INSERT INTO guest_welcome_claims(telegram_user_id)

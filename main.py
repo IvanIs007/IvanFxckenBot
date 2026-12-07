@@ -2274,9 +2274,10 @@ async def start_handler(message: Message) -> None:
     if user_id is None:
         return
 
+    if not is_owner(user_id) and message.chat.type=="private" and not message.from_user.is_bot:
+        await guest_welcome.send_once(message,user_id,OPENROUTER_API_KEY)
+
     if not is_allowed(user_id):
-        if message.chat.type=="private" and not message.from_user.is_bot:
-            await guest_welcome.send_once(message,user_id,OPENROUTER_API_KEY)
         await personality.template(message, "guest_locked",
             "🔒 Доступ к моделям закрыт.\n\n"
             "Нажми «🔑 Ввести ключ доступа» и отправь ключ, который выдал администратор.",

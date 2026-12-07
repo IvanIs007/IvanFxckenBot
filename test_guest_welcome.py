@@ -25,3 +25,18 @@ class WelcomeTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_does_not_block(self):
         with patch.object(w.storage,"claim_guest_welcome",AsyncMock(side_effect=RuntimeError("database"))):
             self.assertFalse(await w.send_once(AsyncMock(),42,"test"))
+
+    async def test_start_existing_guest(self):
+        import main
+        uid=main.ALLOWED_TELEGRAM_ID+12345
+        msg=AsyncMock()
+        msg.from_user=SimpleNamespace(id=uid,is_bot=False)
+        msg.chat=SimpleNamespace(type="private")
+        main.guest_users.add(uid)
+        try:
+            with patch.object(main.guest_welcome,"send_once",AsyncMock()) as welcome,patch.object(main.personality,"template",AsyncMock()) as template:
+                await main.start_handler(msg)
+                welcome.assert_awaited_once_with(msg,uid,main.OPENROUTER_API_KEY)
+                self.assertEqual(template.await_args.args[1],"guest_greeting")
+        finally:
+            main.guest_users.discard(uid)
