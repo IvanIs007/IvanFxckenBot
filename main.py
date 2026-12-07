@@ -1401,6 +1401,11 @@ async def process_conversation_input(message: Message, user_id: int, text: str) 
         return
     ensure_user(user_id)
     if not pending_mode.get(user_id):
+        if not is_owner(user_id):
+            try:
+                await personality.remember_guest_name(user_id,text)
+            except Exception:
+                logger.warning("Could not save guest name preference")
         name=active_dialog[user_id]
         model=selected_model[user_id]
         history=dialogs[user_id][name]
@@ -1961,7 +1966,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
     # Append verified role after all editable prompts, even if compose failed.
     system_prompt += "\n\n"+personality.verified_relationship(is_owner(user_id))
     if not is_owner(user_id) and message.from_user and message.from_user.id==user_id:
-        system_prompt += "\n\n"+personality.guest_name_context(message.from_user.first_name)
+        system_prompt += "\n\n"+await personality.remembered_guest_context(user_id,message.from_user.first_name)
 
     try:
         request_history = history
@@ -3522,7 +3527,7 @@ async def reason_about_visual_observation(
         system=SYSTEM_PROMPT
     system += "\n\n"+visual_memory.REASONING_SYSTEM+"\n\n"+personality.verified_relationship(is_owner(user_id))
     if not is_owner(user_id):
-        system += "\n\n"+personality.guest_name_context(first_name)
+        system += "\n\n"+await personality.remembered_guest_context(user_id,first_name)
     result = await asyncio.wait_for(
         ask_ai(
             [{"role": "user", "content": prompt}],

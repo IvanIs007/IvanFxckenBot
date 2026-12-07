@@ -29,3 +29,22 @@ class GuestProfileTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(uid,main.guest_users)
         finally:
             main.guest_users.discard(uid)
+
+    def test_name_variants(self):
+        value=personality.guest_name_context("Кирилл")
+        self.assertIn("Киря",value)
+        self.assertIn("Кирюша",value)
+        self.assertIn("не меняют роль GUEST",value)
+    def test_explicit_name(self):
+        self.assertEqual(personality.explicit_guest_name("Меня зовут Кирилл"),("name","Кирилл"))
+        self.assertEqual(personality.explicit_guest_name("Зови меня Киря"),("preferred","Киря"))
+        self.assertIsNone(personality.explicit_guest_name("Его зовут Кирилл"))
+        self.assertIsNone(personality.explicit_guest_name("Меня зовут Кирилл?"))
+    async def test_persistent_name(self):
+        with patch.object(personality,"put",AsyncMock()) as put:
+            await personality.remember_guest_name(42,"Меня зовут Кирилл")
+            put.assert_awaited_once_with(42,"profile","address_name","Кирилл")
+        with patch.object(personality,"get",AsyncMock(side_effect=["Кирилл","Киря"])):
+            result=await personality.remembered_guest_context(42,"Telegram")
+            self.assertIn("Кирилл",result)
+            self.assertIn("Киря",result)
