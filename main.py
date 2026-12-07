@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import logging
+import html
+import re
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -1465,6 +1467,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                 original_question=image_row["original_question"],
                 refinements=visual_memory.recent_refinements(prior_history),
                 user_id=user_id,dialog=name,model_id=model_id,
+                first_name=message.from_user.first_name if message.from_user and message.from_user.id==user_id else "",
             )
             history.append({"role": "assistant", "content": result})
             history[:] = history[-MAX_HISTORY_MESSAGES:]
@@ -1957,6 +1960,8 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
         system_prompt += "\n\n"+voice_output.VOICE_GUIDANCE
     # Append verified role after all editable prompts, even if compose failed.
     system_prompt += "\n\n"+personality.verified_relationship(is_owner(user_id))
+    if not is_owner(user_id) and message.from_user and message.from_user.id==user_id:
+        system_prompt += "\n\n"+personality.guest_name_context(message.from_user.first_name)
 
     try:
         request_history = history
@@ -2850,42 +2855,137 @@ async def admin_create_key_handler(callback: CallbackQuery) -> None:
 async def obsolete_model_key(callback: CallbackQuery):
     await callback.answer("Старое меню. Создайте новый гостевой ключ через админ-панель.", show_alert=True)
 
-@router.callback_query(F.data == "admin_list_keys")
-async def admin_list_keys_handler(callback: CallbackQuery) -> None:
-    if not is_owner(callback.from_user.id):
-        return
-    await callback.answer()
-    if not callback.message or callback.message.chat.type != "private":
-        return
-    rows = await storage.list_guest_keys()
-    lines = ["📋 Последние 20 гостевых ключей:"]
-    buttons = []
-    for row in rows:
-        state = "отозван" if row["revoked"] else (f"Telegram ID {row['redeemed_by']}" if row["redeemed_by"] else "свободен")
-        lines.append(f"{row['code']} — {state}")
-        if not row["revoked"]:
-            buttons.append([InlineKeyboardButton(text=f"Отозвать: {row['code'][:20]}", callback_data=f"guest_revoke:{row['id']}")])
+guest_key_confirmations = {}
+guest_key_lock = asyncio.Lock()
+
+def key_admin_allowed(callback):
+    return bool(is_owner(callback.from_user.id) and callback.message and callback.message.chat.type=="private")
+
+def guest_profile_line(row):
+    uid=row["redeemed_by"]
+    if uid is None:
+        return "Не активирован"
+    username=row["username"]
+    name=html.escape((row["first_name"] or "")[:64])
+    profile=f"ID <code>{uid}</code>"
+    if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}",username):
+        profile+=f' · <a href="https://t.me/{username}">@{username}</a>'
+    else:
+        profile+=f' · <a href="tg://user?id={uid}">Профиль</a>'
+    return profile+(" · "+name if name else "")
+
+async def render_guest_keys(message,page=0):
+    rows=await storage.list_guest_keys(page)
+    if not rows and page:
+        page=0
+        rows=await storage.list_guest_keys(0)
+    lines=["🔑 <b>ГОСТЕВЫЕ КЛЮЧИ</b>",f"Страница {page+1} · доступ и профили"]
+    buttons=[]
+    for row in rows[:8]:
+        key_id=row["id"]
+        state="🔴 Отозван" if row["revoked"] else ("🟢 Активен" if row["redeemed_by"] is not None else "⚪ Свободен")
+        lines.append(f'\n<b>#{key_id} · {state}</b>\n<code>{html.escape(row["code"])}</code>\n{guest_profile_line(row)}')
+        action="restore" if row["revoked"] else "revoke"
+        label="↩️ Вернуть" if row["revoked"] else "🚫 Отозвать"
+        buttons.append([InlineKeyboardButton(text=f"{label} #{key_id}",callback_data=f"guest_key:{action}:{key_id}:{page}"),InlineKeyboardButton(text=f"🗑 Удалить #{key_id}",callback_data=f"guest_key:delete:{key_id}:{page}")])
+    if not rows:
+        lines.append("\nКлючей пока нет.")
+    nav=[]
+    if page:
+        nav.append(InlineKeyboardButton(text="‹ Назад",callback_data=f"guest_page:{page-1}"))
+    if len(rows)>8:
+        nav.append(InlineKeyboardButton(text="Далее ›",callback_data=f"guest_page:{page+1}"))
+    if nav:
+        buttons.append(nav)
     buttons.append([InlineKeyboardButton(text="➕ Создать ключ",callback_data="admin_create_key")])
     buttons.append([InlineKeyboardButton(text="‹ Админ-панель",callback_data="adm_home")])
-    if callback.message:
-        await callback.message.edit_text("\n".join(lines),reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    try:
+        await message.edit_text("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),disable_web_page_preview=True)
+    except Exception as exc:
+        if "message is not modified" not in str(exc).lower():
+            await message.answer("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),disable_web_page_preview=True)
 
+@router.callback_query(F.data == "admin_list_keys")
+@router.callback_query(F.data.startswith("guest_page:"))
+async def admin_list_keys_handler(callback: CallbackQuery) -> None:
+    if not key_admin_allowed(callback):
+        await callback.answer("Нет доступа",show_alert=True)
+        return
+    guest_key_confirmations.pop(callback.from_user.id,None)
+    page=0
+    if callback.data.startswith("guest_page:"):
+        try:
+            page=max(0,min(100000,int(callback.data.split(":")[1])))
+        except ValueError:
+            await callback.answer("Неверная страница")
+            return
+    await callback.answer()
+    await render_guest_keys(callback.message,page)
+
+@router.callback_query(F.data.startswith("guest_key:"))
 @router.callback_query(F.data.startswith("guest_revoke:"))
-async def revoke_guest_key(callback: CallbackQuery):
-    if not is_owner(callback.from_user.id):
+async def guest_key_action(callback: CallbackQuery):
+    if not key_admin_allowed(callback):
+        await callback.answer("Нет доступа",show_alert=True)
         return
     try:
-        key_id = int(callback.data.split(":",1)[1])
+        parts=callback.data.split(":")
+        if parts[0]=="guest_revoke" and len(parts)==2:
+            action,key_id,page="revoke",int(parts[1]),0
+        else:
+            _,action,k,p=parts
+            key_id,page=int(k),max(0,min(100000,int(p)))
+        if action not in ("revoke","restore","delete") or key_id<=0:
+            raise ValueError()
     except ValueError:
-        await callback.answer("Неверный ключ")
+        await callback.answer("Неверное действие")
         return
-    uid = await storage.revoke_guest_key(key_id)
-    if uid is not None and not await storage.has_guest_access(uid):
-        guest_users.discard(uid)
-        pending_mode[uid] = None
-    await callback.answer("Ключ отозван")
-    if callback.message:
-        await callback.message.answer("Доступ по ключу отозван.",reply_markup=admin_panel_keyboard())
+    if action=="delete":
+        row=await storage.get_guest_key(key_id)
+        if row is None:
+            await callback.answer("Ключ уже удалён",show_alert=True)
+            return
+        nonce=secrets.token_hex(8)
+        guest_key_confirmations[callback.from_user.id]=(nonce,key_id,page,callback.message.chat.id)
+        await callback.answer()
+        await callback.message.edit_text(
+            f"🗑 Удалить ключ #{key_id} навсегда?\nДоступ по нему прекратится. История гостя сохранится. Вернуть удалённый ключ нельзя.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Удалить навсегда",callback_data="guest_delete_yes:"+nonce)],
+                [InlineKeyboardButton(text="Отмена",callback_data=f"guest_page:{page}")]]))
+        return
+    await callback.answer()
+    await apply_guest_key_action(callback.message,key_id,action,page)
+
+async def apply_guest_key_action(message,key_id,action,page):
+    async with guest_key_lock:
+        result=await storage.change_guest_key(key_id,action)
+        if result is not None and result["uid"] is not None:
+            uid=result["uid"]
+            if result["active"]:
+                guest_users.add(uid)
+            else:
+                guest_users.discard(uid)
+                pending_mode[uid]=None
+    if result is None:
+        await message.answer("Ключ не найден или уже находится в этом состоянии.")
+    else:
+        await message.answer({"revoke":"🚫 Ключ отозван.","restore":"✅ Ключ восстановлен. Прежняя привязка сохранена.","delete":"🗑 Ключ удалён."}[action])
+    await render_guest_keys(message,page)
+
+@router.callback_query(F.data.startswith("guest_delete_yes:"))
+async def guest_delete_confirm(callback: CallbackQuery):
+    if not key_admin_allowed(callback):
+        await callback.answer("Нет доступа",show_alert=True)
+        return
+    uid=callback.from_user.id
+    item=guest_key_confirmations.get(uid)
+    if not item or item[0]!=callback.data.split(":",1)[1] or item[3]!=callback.message.chat.id:
+        await callback.answer("Подтверждение устарело",show_alert=True)
+        return
+    guest_key_confirmations.pop(uid,None)
+    await callback.answer()
+    await apply_guest_key_action(callback.message,item[1],"delete",item[2])
 
 
 @router.message(Command("model"))
@@ -3407,7 +3507,7 @@ async def download_attachment(file_id: str, size: int | None) -> bytes:
 async def reason_about_visual_observation(
     observation: str, question: str, original_question: str = "",
     refinements: list[str] | None = None,
-    *, user_id: int, dialog: str, model_id: str,
+    *, user_id: int, dialog: str, model_id: str, first_name: str = "",
 ) -> str:
     """Use selected chat model over independently extracted visual evidence."""
     prompt = visual_memory.reasoning_request(
@@ -3421,6 +3521,8 @@ async def reason_about_visual_observation(
         logger.exception("Visual personality unavailable; using base prompt")
         system=SYSTEM_PROMPT
     system += "\n\n"+visual_memory.REASONING_SYSTEM+"\n\n"+personality.verified_relationship(is_owner(user_id))
+    if not is_owner(user_id):
+        system += "\n\n"+personality.guest_name_context(first_name)
     result = await asyncio.wait_for(
         ask_ai(
             [{"role": "user", "content": prompt}],
@@ -3477,6 +3579,7 @@ async def respond_to_image(message: Message, user_id: int,
             answer = await reason_about_visual_observation(
                 observation, question or visual_memory.DEFAULT_IMAGE_QUESTION,
                 original_question=question,user_id=user_id,dialog=key,model_id=model_id,
+                first_name=message.from_user.first_name if message.from_user and message.from_user.id==user_id else "",
             )
         except Exception:
             logger.exception("Selected visual reasoning model failed")
@@ -4545,6 +4648,10 @@ async def chat_handler(message: Message) -> None:
         pending_mode[user_id] = None
         key_attempts.pop(user_id, None)
         guest_users.add(user_id)
+        try:
+            await storage.save_telegram_profile(user_id,message.from_user.first_name,message.from_user.username)
+        except Exception:
+            logger.warning("Could not save new guest profile")
         ensure_user(user_id)
         set_dialog_model(user_id,default_chat_model(user_id))
         await personality.template(message, "key_success", "✅ Гостевой доступ активирован. Все модели общения доступны. Генерация фото и видео только владельцу.", reply_markup=main_keyboard(user_id))

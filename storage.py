@@ -21,6 +21,10 @@ async def connect():
     )
     async with pool.acquire() as con:
         await con.execute("""CREATE TABLE IF NOT EXISTS guest_keys (id BIGSERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, redeemed_by BIGINT, revoked BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS telegram_profiles (
+            telegram_user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
+            username TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
         await con.execute("""CREATE TABLE IF NOT EXISTS personality_settings (owner_id BIGINT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, PRIMARY KEY(owner_id,scope,key))""")
         await con.execute("""
             CREATE TABLE IF NOT EXISTS bot_user_state (
@@ -828,6 +832,18 @@ class PersistenceMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         try:
+            user = data.get("event_from_user")
+            if user is None:
+                for kind in ("message","callback_query","edited_message"):
+                    item=getattr(event,kind,None)
+                    if item is not None:
+                        user=getattr(item,"from_user",None)
+                        break
+            if user is not None and not user.is_bot and self.main.is_allowed(user.id):
+                try:
+                    await save_telegram_profile(user.id,user.first_name,user.username)
+                except Exception:
+                    log.warning("Could not update Telegram profile")
             return await handler(event, data)
         finally:
             await save(self.main)
@@ -840,8 +856,38 @@ async def redeem_guest_key(code, uid):
         return False
     return await pool.fetchval("UPDATE guest_keys SET redeemed_by=$2 WHERE code=$1 AND NOT revoked AND (redeemed_by IS NULL OR redeemed_by=$2) RETURNING id",code,uid) is not None
 
-async def list_guest_keys():
-    return await pool.fetch("SELECT id,code,redeemed_by,revoked FROM guest_keys ORDER BY id DESC LIMIT 20")
+async def save_telegram_profile(uid,first_name,username):
+    await pool.execute("""INSERT INTO telegram_profiles(telegram_user_id,first_name,username)
+        VALUES($1,$2,$3) ON CONFLICT(telegram_user_id) DO UPDATE SET
+        first_name=EXCLUDED.first_name,username=EXCLUDED.username,updated_at=NOW()""",
+        uid,(first_name or "")[:128],(username or "")[:64] or None)
+
+async def list_guest_keys(page=0):
+    return await pool.fetch("""SELECT k.id,k.code,k.redeemed_by,k.revoked,p.first_name,p.username
+        FROM guest_keys k LEFT JOIN telegram_profiles p ON p.telegram_user_id=k.redeemed_by
+        ORDER BY k.id DESC LIMIT 9 OFFSET $1""",max(0,page)*8)
+
+async def get_guest_key(key_id):
+    return await pool.fetchrow("SELECT id,code,redeemed_by,revoked FROM guest_keys WHERE id=$1",key_id)
+
+async def change_guest_key(key_id,action):
+    queries={
+        "revoke":"UPDATE guest_keys SET revoked=TRUE WHERE id=$1 AND NOT revoked RETURNING id,redeemed_by",
+        "restore":"UPDATE guest_keys SET revoked=FALSE WHERE id=$1 AND revoked RETURNING id,redeemed_by",
+        "delete":"DELETE FROM guest_keys WHERE id=$1 RETURNING id,redeemed_by",
+    }
+    if action not in queries:
+        raise ValueError("Invalid key action")
+    async with pool.acquire() as con:
+        async with con.transaction():
+            row=await con.fetchrow(queries[action],key_id)
+            if row is None:
+                return None
+            uid=row["redeemed_by"]
+            active=bool(uid is not None and await con.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM guest_keys WHERE redeemed_by=$1 AND NOT revoked)",uid))
+            return {"uid":uid,"active":active}
+
 
 async def revoke_guest_key(key_id):
     return await pool.fetchval("UPDATE guest_keys SET revoked=TRUE WHERE id=$1 RETURNING redeemed_by",key_id)
