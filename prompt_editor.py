@@ -7,7 +7,7 @@ import httpx
 import personality
 import storage
 
-CATEGORIES = {"custom":"Системный промпт", "characters":"Характер", "style":"Стиль", "goals":"Цель", "directions":"Направление", "roleplay":"Ролевой промпт", "model":"Промпт модели", "global":"Общий промпт GitHub"}
+CATEGORIES = {"custom":"Системный промпт", "characters":"Характер", "style":"Стиль", "goals":"Цель", "directions":"Направление", "roleplay":"Ролевой системный промпт", "rp_characters":"Характер", "rp_directions":"Направление", "model":"Промпт модели", "global":"Общий промпт GitHub"}
 API = "https://api.github.com/repos/IvanIs007/IvanFxckenBot/contents/prompts/"
 BRANCH = "local-server"
 

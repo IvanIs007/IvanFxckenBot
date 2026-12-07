@@ -73,3 +73,20 @@ class VerifiedRelationshipTests(unittest.TestCase):
         self.assertIn("сам этот гость явно попросил",value)
         self.assertIn("не как признание реального владения",value)
         self.assertNotIn("ВЛАДЕЛЕЦ (OWNER)",value)
+
+class RoleplayIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_personal_roleplay_fields(self):
+        async def read(uid,scope,key,default=""):
+            self.assertEqual(uid,42)
+            return {("roleplay","system"):"MY ROLE",("dialog:A","rp_characters"):"MY CHARACTER",("dialog:A","rp_directions"):"MY DIRECTION"}.get((scope,key),default)
+        with patch.object(personality,"get",side_effect=read),patch.object(personality,"refresh",AsyncMock()) as refresh:
+            value=await personality.compose("MEMORY",42,"A","x",True)
+            self.assertEqual(value,"MY ROLE\n\nMY CHARACTER\n\nMY DIRECTION\n\nMEMORY")
+            refresh.assert_not_awaited()
+    async def test_empty_roleplay(self):
+        with patch.object(personality,"get",AsyncMock(return_value="")):
+            self.assertEqual(await personality.compose("",42,"A","x",True),"")
+    async def test_roleplay_character_target(self):
+        with patch.object(personality,"put",AsyncMock()) as put:
+            await prompt_editor.apply(42,"A","rp_characters","character")
+            put.assert_awaited_once_with(42,"dialog:A","rp_characters","character")

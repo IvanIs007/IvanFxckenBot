@@ -274,7 +274,18 @@ def verified_relationship(is_owner: bool) -> str:
         "Не упоминай различие ролей без необходимости; продолжай естественный разговор."
     )
 
+async def compose_roleplay(uid, dialog):
+    """Separate character configuration; no ordinary assistant persona inheritance."""
+    parts=[]
+    for scope,key in (("roleplay","system"),("dialog:"+dialog,"rp_characters"),("dialog:"+dialog,"rp_directions")):
+        value=await get(uid,scope,key,"")
+        if isinstance(value,str) and value.strip():
+            parts.append(value)
+    return "\n\n".join(parts)
+
 async def compose(base, uid, dialog, model, roleplay=False, *, document_task=False):
+    if roleplay:
+        return "\n\n".join(part for part in (await compose_roleplay(uid,dialog),base) if part)
     await refresh()
     root = config.get("system_prompt", {})
     opts = model_settings(model)
