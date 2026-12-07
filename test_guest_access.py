@@ -37,6 +37,23 @@ class GuestAccessTest(unittest.TestCase):
         self.assertIn(normal, main.guest_model_ids())
         self.assertIn(rp, main.guest_model_ids())
 
+    def test_guest_tiers(self):
+        main.guest_users.add(self.uid)
+        owner=main.ALLOWED_TELEGRAM_ID
+        guest_categories=[b.callback_data for row in main.models_keyboard(self.uid).inline_keyboard for b in row]
+        self.assertEqual(guest_categories,["ui_models:cheap"])
+        owner_categories=[b.callback_data for row in main.models_keyboard(owner).inline_keyboard for b in row]
+        self.assertEqual(set(owner_categories),{"ui_models:cheap","ui_models:medium","ui_models:expensive"})
+        for key,item in main.MODEL_OPTIONS.items():
+            self.assertTrue(main.user_has_model(owner,item["model"]))
+            if item["tier"]!="cheap":
+                self.assertFalse(main.user_has_model(self.uid,item["model"]))
+                self.assertEqual(main.valid_dialog_model(self.uid,item["model"]),main.default_chat_model(self.uid))
+                buttons=[b.callback_data for row in main.models_keyboard(self.uid,item["tier"]).inline_keyboard for b in row]
+                self.assertNotIn("model:"+key,buttons)
+            else:
+                self.assertTrue(main.user_has_model(self.uid,item["model"]))
+
     def test_owner(self):
         self.assertTrue(main.user_has_model(main.ALLOWED_TELEGRAM_ID,main.IMAGE_MODEL))
     def test_keys(self):

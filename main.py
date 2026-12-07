@@ -279,7 +279,7 @@ def guest_has_any_access(user_id: int) -> bool:
 
 
 def guest_model_ids() -> set[str]:
-    return {item["model"] for item in MODEL_OPTIONS.values()} | {item["model"] for item in RP_MODEL_OPTIONS.values()} | {STT_MODEL}
+    return {item["model"] for item in MODEL_OPTIONS.values() if item["tier"]=="cheap"} | {item["model"] for item in RP_MODEL_OPTIONS.values()} | {STT_MODEL}
 
 
 def generate_access_code() -> str:
@@ -296,7 +296,7 @@ def ensure_user(user_id: int) -> None:
     if is_owner(user_id):
         selected_model[user_id] = DEFAULT_MODEL
     else:
-        selected_model[user_id] = DEFAULT_MODEL if user_has_model(user_id, DEFAULT_MODEL) else "openrouter/free"
+        selected_model[user_id] = default_chat_model(user_id)
     dialog_models[user_id] = {"Диалог 1": selected_model[user_id]}
     pending_mode[user_id] = None
     dialog_summaries[user_id] = {"Диалог 1": ""}
@@ -322,7 +322,10 @@ def roleplay_config(model_id: str) -> dict | None:
 
 
 def default_chat_model(uid):
-    return DEFAULT_MODEL if user_has_model(uid,DEFAULT_MODEL) else "openrouter/free"
+    if user_has_model(uid,DEFAULT_MODEL):
+        return DEFAULT_MODEL
+    deepseek=MODEL_OPTIONS["deepseek"]["model"]
+    return deepseek if user_has_model(uid,deepseek) else "openrouter/free"
 
 def valid_dialog_model(uid, model):
     if model in LEGACY_RP_MODELS:
@@ -485,14 +488,18 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
 def models_keyboard(user_id=None, tier=None) -> InlineKeyboardMarkup:
     rows=[]
     groups=[("cheap","🟢 Экономные / локальные"),("medium","🟡 Продвинутые"),("expensive","🔴 Дорогие")]
+    if not is_owner(user_id):
+        groups=groups[:1]
+        if tier not in (None,"cheap"):
+            tier=None
     if tier is None:
         for code,title in groups:
-            count=sum(item["tier"]==code for item in MODEL_OPTIONS.values())
+            count=sum(item["tier"]==code and user_has_model(user_id,item["model"]) for item in MODEL_OPTIONS.values())
             if count:
                 rows.append([InlineKeyboardButton(text=f"{title} · {count}",callback_data="ui_models:"+code)])
     else:
         for key,item in MODEL_OPTIONS.items():
-            if item["tier"]==tier:
+            if item["tier"]==tier and user_has_model(user_id,item["model"]):
                 mark="✓ " if selected_model.get(user_id)==item["model"] else ""
                 rows.append([InlineKeyboardButton(text=mark+item["title"],callback_data="model:"+key)])
         rows.append([InlineKeyboardButton(text="← Категории",callback_data="ui_models:all")])
@@ -2603,7 +2610,7 @@ async def access_key_prompt_handler(message: Message) -> None:
         await message.answer("Вводите ключ только в личном чате с ботом.")
         return
     pending_mode[user_id] = "access_key"
-    await personality.template(message, "key_prompt", "🔑 Отправь гостевой ключ одним сообщением.\nПосле активации доступны все модели общения, кроме генерации изображений и видео.")
+    await personality.template(message, "key_prompt", "🔑 Отправь гостевой ключ одним сообщением.\nПосле активации доступны экономные и локальные модели, ролевое общение, голос, анализ фото и документов.")
 
 
 @router.message(Command("admin"))
@@ -2860,8 +2867,8 @@ async def admin_create_key_handler(callback: CallbackQuery) -> None:
         await callback.message.edit_text(
             f"🔑 Гостевой ключ\n\n<code>{code}</code>\n\n"
             "Одноразовый ключ: привязывается к Telegram ID первого гостя. "
-            "Доступны все модели общения, голос, фото для анализа и документы. "
-            "Генерация изображений и видео только владельцу.",
+            "Доступны экономные и локальные модели, ролевое общение, голос, фото для анализа и документы. "
+            "Продвинутые и дорогие модели, генерация изображений и видео только владельцу.",
             parse_mode="HTML", reply_markup=admin_panel_keyboard(),
         )
 
@@ -3110,6 +3117,9 @@ async def ui_models_category(callback: CallbackQuery):
     tier=callback.data.split(":",1)[1]
     if tier not in ("all","cheap","medium","expensive"):
         await callback.answer("Неизвестная категория")
+        return
+    if tier in ("medium","expensive") and not is_owner(uid):
+        await callback.answer("Категория доступна только владельцу",show_alert=True)
         return
     await callback.answer()
     if callback.message:
@@ -4753,7 +4763,7 @@ async def chat_handler(message: Message) -> None:
             logger.warning("Could not save new guest profile")
         ensure_user(user_id)
         set_dialog_model(user_id,default_chat_model(user_id))
-        await personality.template(message, "key_success", "✅ Гостевой доступ активирован. Все модели общения доступны. Генерация фото и видео только владельцу.", reply_markup=main_keyboard(user_id))
+        await personality.template(message, "key_success", "✅ Гостевой доступ активирован. Экономные, локальные и ролевые модели доступны. Продвинутые и дорогие модели, генерация фото и видео только владельцу.", reply_markup=main_keyboard(user_id))
         return
 
     dev_mode = pending_mode.get(user_id)
