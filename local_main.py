@@ -7,7 +7,7 @@ import storage
 logging.basicConfig(level=logging.INFO)
 
 async def main():
-    logging.info("Starting Isakov AI with PostgreSQL persistence")
+    logging.info("Starting IvanFucken AI with PostgreSQL persistence")
     await storage.connect()
     try:
         await storage.load(bot_main)

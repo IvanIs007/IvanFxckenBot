@@ -21,6 +21,7 @@ import personality
 import prompt_editor
 import admin_ui
 import voice_output
+import reply_intent
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -45,6 +46,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("isakov-bot")
+# HTTPX INFO logs include Telegram download URLs with the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
@@ -1388,6 +1392,45 @@ def roleplay_system_prompt(user_id: int, dialog_name: str) -> str:
             "факты и не противоречь ей без явной причины:\n" + memory
         )
     return prompt
+
+
+async def process_conversation_input(message: Message, user_id: int, text: str) -> None:
+    if not is_allowed(user_id):
+        return
+    ensure_user(user_id)
+    if not pending_mode.get(user_id):
+        name=active_dialog[user_id]
+        model=selected_model[user_id]
+        history=dialogs[user_id][name]
+        action=None
+        direct=reply_intent.fast_mode(text)
+        if direct:
+            action=(direct,False)
+        elif reply_intent.should_classify(text,history) and user_has_model(user_id,model):
+            try:
+                current=await voice_output.mode(user_id,name)
+                raw=await asyncio.wait_for(
+                    ask_ai(
+                        [{"role":"user","content":reply_intent.classifier_input(text,history,current)}],
+                        model,system_prompt=reply_intent.SYSTEM,max_tokens=120,
+                        allow_cloud_fallback=False,
+                    ),
+                    timeout=12,
+                )
+                action=reply_intent.parse_result(raw)
+            except Exception:
+                logger.warning("Reply format classification unavailable; continuing chat")
+        if action and is_allowed(user_id) and active_dialog.get(user_id)==name and selected_model.get(user_id)==model and not pending_mode.get(user_id):
+            value,continue_chat=action
+            try:
+                await set_reply_mode(message,user_id,value)
+                logger.info("Reply format switched from conversational input: %s",value)
+            except Exception:
+                logger.exception("Could not switch reply format")
+                await message.answer("Не удалось переключить формат ответов. Попробуй кнопку «Текст» или «Голос».")
+            if not continue_chat:
+                return
+    await process_prompt(message,user_id,text)
 
 
 async def process_prompt(message: Message, user_id: int, text: str) -> None:
@@ -3868,7 +3911,7 @@ async def voice_handler(message: Message) -> None:
         f"🎙 Распознано:\n{transcript}{cost_suffix}"
     )
 
-    await process_prompt(message, user_id, transcript)
+    await process_conversation_input(message, user_id, transcript)
 
 
 def prompt_keyboard(roleplay=False):
@@ -4566,7 +4609,7 @@ async def chat_handler(message: Message) -> None:
         )
         return
 
-    await process_prompt(message, user_id, text)
+    await process_conversation_input(message, user_id, text)
 
 
 @router.message()
