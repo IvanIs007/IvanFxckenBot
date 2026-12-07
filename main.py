@@ -475,6 +475,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
     return pe_keyboard([
         ("🎭 Личность и промпты","adm_personality"),
         ("🔑 Гостевой доступ","adm_keys"),
+        ("👥 Гости без ключа","unkeyed_guests:0"),
         ("💬 Сообщения и шаблоны","adm_templates"),
         ("✨ Premium Emoji","adm_emoji"),
         ("🔄 GitHub и диагностика","adm_sync"),
@@ -2275,6 +2276,10 @@ async def start_handler(message: Message) -> None:
         return
 
     if not is_owner(user_id) and message.chat.type=="private" and not message.from_user.is_bot:
+        try:
+            await storage.record_guest_start(user_id,message.from_user.first_name,message.from_user.username)
+        except Exception:
+            logger.warning("Could not record guest start")
         await guest_welcome.send_once(message,user_id,OPENROUTER_API_KEY)
 
     if not is_allowed(user_id):
@@ -2946,6 +2951,57 @@ async def render_guest_keys(message,page=0,force_profiles=False):
     except Exception as exc:
         if "message is not modified" not in str(exc).lower():
             await message.answer("\n".join(lines),parse_mode="HTML",reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),disable_web_page_preview=True)
+
+async def render_unkeyed_guests(message,page=0,force_profiles=False):
+    count,rows=await storage.list_unkeyed_guests(ALLOWED_TELEGRAM_ID,page)
+    if not rows and page:
+        page=max(0,(count-1)//8)
+        count,rows=await storage.list_unkeyed_guests(ALLOWED_TELEGRAM_ID,page)
+    if await refresh_guest_profiles(rows,force_profiles):
+        count,rows=await storage.list_unkeyed_guests(ALLOWED_TELEGRAM_ID,page)
+    lines=["👥 <b>ГОСТИ БЕЗ КЛЮЧА</b>",
+           f"Всего без действующего доступа: {count}",
+           f"Страница {page+1} из {max(1,(count+7)//8)}"]
+    for row in rows:
+        status="🔴 Ключ отозван" if row["has_revoked_key"] else "⚪ Нет действующего ключа"
+        first=row["first_started_at"].strftime("%d.%m.%Y %H:%M")
+        last=row["last_started_at"].strftime("%d.%m.%Y %H:%M")
+        lines.append(f"\n{status}\n{guest_profile_line(row)}\nПервый /start: {first} UTC\nПоследний /start: {last} UTC")
+    if not rows:
+        lines.append("\nПока нет гостей без действующего ключа.")
+    nav=[]
+    if page:
+        nav.append(InlineKeyboardButton(text="‹ Назад",callback_data=f"unkeyed_guests:{page-1}"))
+    if (page+1)*8<count:
+        nav.append(InlineKeyboardButton(text="Далее ›",callback_data=f"unkeyed_guests:{page+1}"))
+    buttons=[nav] if nav else []
+    buttons.extend([
+        [InlineKeyboardButton(text="🔄 Обновить профили",callback_data=f"unkeyed_refresh:{page}")],
+        [InlineKeyboardButton(text="🔑 Список ключей",callback_data="admin_list_keys")],
+        [InlineKeyboardButton(text="‹ Админ-панель",callback_data="adm_home")],
+    ])
+    text="\n".join(lines)
+    keyboard=InlineKeyboardMarkup(inline_keyboard=buttons)
+    try:
+        await message.edit_text(text,parse_mode="HTML",reply_markup=keyboard,disable_web_page_preview=True)
+    except Exception as exc:
+        if "message is not modified" not in str(exc).lower():
+            await message.answer(text,parse_mode="HTML",reply_markup=keyboard,disable_web_page_preview=True)
+
+@router.callback_query(F.data.startswith("unkeyed_guests:"))
+@router.callback_query(F.data.startswith("unkeyed_refresh:"))
+async def unkeyed_guests_handler(callback: CallbackQuery):
+    if not key_admin_allowed(callback):
+        await callback.answer("Нет доступа",show_alert=True)
+        return
+    try:
+        page=max(0,min(100000,int(callback.data.split(":",1)[1])))
+    except ValueError:
+        await callback.answer("Неверная страница")
+        return
+    await callback.answer()
+    await render_unkeyed_guests(callback.message,page,force_profiles=callback.data.startswith("unkeyed_refresh:"))
+
 
 @router.callback_query(F.data == "admin_list_keys")
 @router.callback_query(F.data.startswith("guest_page:"))
@@ -4179,7 +4235,7 @@ async def admin_ui_callback(callback: CallbackQuery):
                 rows.append(("‹ Личность и промпты","adm_personality"))
                 await msg.answer("🧠 Выбери модель для редактирования. Текущий диалог не переключится.",reply_markup=pe_keyboard(rows))
             elif action=="adm_keys":
-                await msg.answer("🔑 ГОСТЕВОЙ ДОСТУП",reply_markup=pe_keyboard([("➕ Создать ключ","admin_create_key"),("📋 Список ключей","admin_list_keys"),("‹ Админ-панель","adm_home")]))
+                await msg.answer("🔑 ГОСТЕВОЙ ДОСТУП",reply_markup=pe_keyboard([("➕ Создать ключ","admin_create_key"),("📋 Список ключей","admin_list_keys"),("👥 Гости без ключа","unkeyed_guests:0"),("‹ Админ-панель","adm_home")]))
             elif action=="adm_templates":
                 await msg.answer("💬 СООБЩЕНИЯ БОТА",reply_markup=pe_keyboard([(v,"adm_tpl:"+k) for k,v in admin_ui.TEMPLATES.items()]+[("‹ Админ-панель","adm_home")]))
             elif action=="adm_emoji":

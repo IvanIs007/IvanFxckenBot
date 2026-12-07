@@ -34,6 +34,16 @@ async def connect():
             telegram_user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
             username TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS guest_starts (
+            telegram_user_id BIGINT PRIMARY KEY,
+            first_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        await con.execute("""INSERT INTO guest_starts(telegram_user_id,first_started_at,last_started_at)
+            SELECT telegram_user_id,claimed_at,claimed_at FROM guest_welcome_claims
+            ON CONFLICT(telegram_user_id) DO NOTHING""")
+        await con.execute("""CREATE INDEX IF NOT EXISTS guest_starts_last_idx
+            ON guest_starts(last_started_at DESC,telegram_user_id DESC)""")
         await con.execute("""CREATE TABLE IF NOT EXISTS personality_settings (owner_id BIGINT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, value JSONB NOT NULL, PRIMARY KEY(owner_id,scope,key))""")
         await con.execute("""
             CREATE TABLE IF NOT EXISTS bot_user_state (
@@ -957,3 +967,31 @@ async def reserve_welcome_generation():
 async def save_welcome_voice_file(file_id):
     await pool.execute("UPDATE guest_welcome_state SET file_id=$1 WHERE id=1",file_id)
 
+
+
+async def record_guest_start(uid,first_name,username):
+    """Record a private /start independently of the voice welcome allowance."""
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.execute("""INSERT INTO guest_starts(telegram_user_id)
+                VALUES($1) ON CONFLICT(telegram_user_id) DO UPDATE SET last_started_at=NOW()""",uid)
+            await con.execute("""INSERT INTO telegram_profiles(telegram_user_id,first_name,username)
+                VALUES($1,$2,$3) ON CONFLICT(telegram_user_id) DO UPDATE SET
+                first_name=EXCLUDED.first_name,username=EXCLUDED.username,updated_at=NOW()""",
+                uid,(first_name or "")[:128],(username or "")[:64] or None)
+
+async def list_unkeyed_guests(owner_uid,page=0):
+    """Only observed private starts, excluding the owner and active key holders."""
+    where="""FROM guest_starts g
+        LEFT JOIN telegram_profiles p ON p.telegram_user_id=g.telegram_user_id
+        WHERE g.telegram_user_id<>$1 AND NOT EXISTS (
+            SELECT 1 FROM guest_keys k WHERE k.redeemed_by=g.telegram_user_id AND NOT k.revoked)"""
+    async with pool.acquire() as con:
+        async with con.transaction(isolation="repeatable_read",readonly=True):
+            count=await con.fetchval("SELECT COUNT(*) "+where,owner_uid)
+            rows=await con.fetch("""SELECT g.telegram_user_id AS redeemed_by,g.first_started_at,g.last_started_at,
+                p.first_name,p.username,p.updated_at AS profile_updated_at,
+                EXISTS(SELECT 1 FROM guest_keys old WHERE old.redeemed_by=g.telegram_user_id AND old.revoked) AS has_revoked_key
+                """+where+" ORDER BY g.last_started_at DESC,g.telegram_user_id DESC LIMIT 8 OFFSET $2",
+                owner_uid,max(0,page)*8)
+            return count,rows

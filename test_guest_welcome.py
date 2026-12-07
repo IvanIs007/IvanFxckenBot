@@ -30,11 +30,11 @@ class WelcomeTests(unittest.IsolatedAsyncioTestCase):
         import main
         uid=main.ALLOWED_TELEGRAM_ID+12345
         msg=AsyncMock()
-        msg.from_user=SimpleNamespace(id=uid,is_bot=False)
+        msg.from_user=SimpleNamespace(id=uid,is_bot=False,first_name="Guest",username=None)
         msg.chat=SimpleNamespace(type="private")
         main.guest_users.add(uid)
         try:
-            with patch.object(main.guest_welcome,"send_once",AsyncMock()) as welcome,patch.object(main.personality,"template",AsyncMock()) as template:
+            with patch.object(main.storage,"record_guest_start",AsyncMock()),patch.object(main.guest_welcome,"send_once",AsyncMock()) as welcome,patch.object(main.personality,"template",AsyncMock()) as template:
                 await main.start_handler(msg)
                 welcome.assert_awaited_once_with(msg,uid,main.OPENROUTER_API_KEY)
                 self.assertEqual(template.await_args.args[1],"guest_greeting")
