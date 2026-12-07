@@ -14,6 +14,7 @@ class GuestProfileTests(unittest.IsolatedAsyncioTestCase):
         row={"redeemed_by":42,"username":"example_name","first_name":"<Анна>"}
         value=main.guest_profile_line(row)
         self.assertIn("https://t.me/example_name",value)
+        self.assertIn('href="tg://user?id=42">42</a>',value)
         self.assertIn("&lt;Анна&gt;",value)
         row["username"]=None
         self.assertIn("tg://user?id=42",main.guest_profile_line(row))

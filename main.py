@@ -2872,11 +2872,11 @@ def guest_profile_line(row):
         return "Не активирован"
     username=row["username"]
     name=html.escape((row["first_name"] or "")[:64])
-    profile=f"ID <code>{uid}</code>"
+    profile=f'ID <a href="tg://user?id={uid}">{uid}</a>'
     if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}",username):
         profile+=f' · <a href="https://t.me/{username}">@{username}</a>'
     else:
-        profile+=f' · <a href="tg://user?id={uid}">Профиль</a>'
+        profile+=" · без @username"
     return profile+(" · "+name if name else "")
 
 async def render_guest_keys(message,page=0):
