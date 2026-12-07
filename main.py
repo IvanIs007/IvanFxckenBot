@@ -2876,14 +2876,46 @@ def guest_profile_line(row):
     if username and re.fullmatch(r"[A-Za-z0-9_]{1,32}",username):
         profile+=f' · <a href="https://t.me/{username}">@{username}</a>'
     else:
-        profile+=" · без @username"
+        profile+=" · "+("username не указан" if row.get("profile_updated_at") is not None else "профиль ещё не получен")
     return profile+(" · "+name if name else "")
 
-async def render_guest_keys(message,page=0):
+async def refresh_guest_profiles(rows,force=False):
+    """Use only the official Bot API for already bound guest accounts."""
+    from datetime import datetime, timezone, timedelta
+    cutoff=datetime.now(timezone.utc)-timedelta(hours=24)
+    seen=set()
+    candidates=[]
+    for row in rows[:8]:
+        uid=row["redeemed_by"]
+        updated=row.get("profile_updated_at")
+        if uid is None or uid in seen or (not force and updated is not None and updated>=cutoff):
+            continue
+        seen.add(uid)
+        candidates.append(uid)
+    sem=asyncio.Semaphore(3)
+    async def refresh(uid):
+        async with sem:
+            try:
+                chat=await asyncio.wait_for(bot.get_chat(uid),timeout=4)
+                if chat.id!=uid or chat.type!="private":
+                    return False
+                await storage.save_telegram_profile(uid,chat.first_name,chat.username)
+                return True
+            except Exception:
+                # A failed lookup must not erase a previously saved profile.
+                logger.info("Guest profile unavailable through Bot API")
+                return False
+    if candidates:
+        await asyncio.gather(*(refresh(uid) for uid in candidates))
+    return bool(candidates)
+
+async def render_guest_keys(message,page=0,force_profiles=False):
     rows=await storage.list_guest_keys(page)
     if not rows and page:
         page=0
         rows=await storage.list_guest_keys(0)
+    if await refresh_guest_profiles(rows,force_profiles):
+        rows=await storage.list_guest_keys(page)
     lines=["🔑 <b>ГОСТЕВЫЕ КЛЮЧИ</b>",f"Страница {page+1} · доступ и профили"]
     buttons=[]
     for row in rows[:8]:
@@ -2902,6 +2934,7 @@ async def render_guest_keys(message,page=0):
         nav.append(InlineKeyboardButton(text="Далее ›",callback_data=f"guest_page:{page+1}"))
     if nav:
         buttons.append(nav)
+    buttons.append([InlineKeyboardButton(text="🔄 Обновить профили",callback_data=f"guest_refresh:{page}")])
     buttons.append([InlineKeyboardButton(text="➕ Создать ключ",callback_data="admin_create_key")])
     buttons.append([InlineKeyboardButton(text="‹ Админ-панель",callback_data="adm_home")])
     try:
@@ -2912,20 +2945,21 @@ async def render_guest_keys(message,page=0):
 
 @router.callback_query(F.data == "admin_list_keys")
 @router.callback_query(F.data.startswith("guest_page:"))
+@router.callback_query(F.data.startswith("guest_refresh:"))
 async def admin_list_keys_handler(callback: CallbackQuery) -> None:
     if not key_admin_allowed(callback):
         await callback.answer("Нет доступа",show_alert=True)
         return
     guest_key_confirmations.pop(callback.from_user.id,None)
     page=0
-    if callback.data.startswith("guest_page:"):
+    if callback.data.startswith(("guest_page:","guest_refresh:")):
         try:
             page=max(0,min(100000,int(callback.data.split(":")[1])))
         except ValueError:
             await callback.answer("Неверная страница")
             return
     await callback.answer()
-    await render_guest_keys(callback.message,page)
+    await render_guest_keys(callback.message,page,force_profiles=callback.data.startswith("guest_refresh:"))
 
 @router.callback_query(F.data.startswith("guest_key:"))
 @router.callback_query(F.data.startswith("guest_revoke:"))

@@ -49,3 +49,16 @@ class GuestProfileTests(unittest.IsolatedAsyncioTestCase):
             result=await personality.remembered_guest_context(42,"Telegram")
             self.assertIn("Кирилл",result)
             self.assertIn("Киря",result)
+
+    async def test_profile_backfill(self):
+        from types import SimpleNamespace
+        row={"redeemed_by":42,"profile_updated_at":None}
+        with patch.object(main.bot,"get_chat",AsyncMock(return_value=SimpleNamespace(id=42,type="private",first_name="Кирилл",username="example_user"))),patch.object(storage,"save_telegram_profile",AsyncMock()) as save:
+            self.assertTrue(await main.refresh_guest_profiles([row,row]))
+            save.assert_awaited_once_with(42,"Кирилл","example_user")
+        with patch.object(main.bot,"get_chat",AsyncMock(side_effect=RuntimeError("unavailable"))),patch.object(storage,"save_telegram_profile",AsyncMock()) as save:
+            await main.refresh_guest_profiles([row],True)
+            save.assert_not_awaited()
+    def test_unknown_profile(self):
+        row={"redeemed_by":42,"username":None,"first_name":None,"profile_updated_at":None}
+        self.assertIn("профиль ещё не получен",main.guest_profile_line(row))

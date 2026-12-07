@@ -863,7 +863,7 @@ async def save_telegram_profile(uid,first_name,username):
         uid,(first_name or "")[:128],(username or "")[:64] or None)
 
 async def list_guest_keys(page=0):
-    return await pool.fetch("""SELECT k.id,k.code,k.redeemed_by,k.revoked,p.first_name,p.username
+    return await pool.fetch("""SELECT k.id,k.code,k.redeemed_by,k.revoked,p.first_name,p.username,p.updated_at AS profile_updated_at
         FROM guest_keys k LEFT JOIN telegram_profiles p ON p.telegram_user_id=k.redeemed_by
         ORDER BY k.id DESC LIMIT 9 OFFSET $1""",max(0,page)*8)
 
