@@ -251,18 +251,36 @@ async def emoji_entries():
     rows = await storage.pool.fetch("SELECT key,value FROM personality_settings WHERE owner_id=0 AND scope='emoji' ORDER BY key LIMIT 100")
     return {r["key"]: json.loads(r["value"]) for r in rows if json.loads(r["value"]) is not None}
 
-EMOJI_TOKEN = re.compile(r"\[emoji:([a-z0-9_]{1,32})\]")
+# Accept the common variants produced by language models.
+EMOJI_TOKEN = re.compile(r"\[\s*emoji\s*:\s*([a-z0-9_ -]{1,48})\s*\]",re.I)
+EMOJI_FALLBACKS={"blackheart":"🖤","pinkheart":"🩷","heart":"❤️","pinklips":"💋","lips":"💋","kiss":"💋","smile":"😊","laugh":"😂","cat":"🐈‍⬛","sparkles":"✨","sad":"😔","wink":"😉"}
 
-async def render_emoji(rendered):
-    entries = await emoji_entries()
+def emoji_key(value):
+    return re.sub(r"[^a-z0-9]","",value.casefold())
+
+async def safe_emoji_entries():
+    try:
+        raw=await emoji_entries()
+        return {emoji_key(k):v for k,v in raw.items() if isinstance(v,dict)}
+    except Exception:
+        log.exception("Emoji lookup failed; using Unicode defaults")
+        return {}
+
+def emoji_value(entries,key):
+    key=emoji_key(key)
+    item=entries.get(key,{})
+    fallback=item.get("fallback") or EMOJI_FALLBACKS.get(key,"")
+    return str(item.get("id","")),str(fallback)
+
+async def render_emoji(rendered,custom=True):
+    entries=await safe_emoji_entries()
     def replace(match):
-        item = entries.get(match.group(1))
-        if not item:
-            return ""
-        return '<tg-emoji emoji-id="' + html.escape(item["id"], quote=True) + '">' + html.escape(item["fallback"]) + '</tg-emoji>'
-    # Do not insert custom emoji inside code or pre blocks.
+        ident,fallback=emoji_value(entries,match.group(1))
+        if custom and ident.isdigit() and fallback:
+            return '<tg-emoji emoji-id="'+html.escape(ident,quote=True)+'">'+html.escape(fallback)+'</tg-emoji>'
+        return html.escape(fallback)
     return "".join(part if part.startswith(("<code>","<pre>")) else EMOJI_TOKEN.sub(replace,part) for part in re.split(r"(<code>.*?</code>|<pre>.*?</pre>)",rendered,flags=re.S))
 
 async def plain_emoji(text):
-    entries = await emoji_entries()
-    return EMOJI_TOKEN.sub(lambda m: entries.get(m.group(1),{}).get("fallback",""),text)
+    entries=await safe_emoji_entries()
+    return EMOJI_TOKEN.sub(lambda m:emoji_value(entries,m.group(1))[1],text)

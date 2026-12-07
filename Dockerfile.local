@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py local_main.py storage.py developer_agent.py telegram_format.py attachments.py document_memory.py semantic_search.py response_edit.py working_state.py visual_memory.py ./
 
 COPY personality.py prompt_editor.py admin_ui.py voice_output.py ./
-COPY test_guest_access.py test_prompt_files.py test_prompt_editor.py test_navigation.py test_admin_ui.py test_voice_output.py ./
+COPY test_guest_access.py test_prompt_files.py test_prompt_editor.py test_navigation.py test_admin_ui.py test_voice_output.py test_daily_regressions.py ./
 COPY prompts ./prompts
 
 CMD ["python", "local_main.py"]

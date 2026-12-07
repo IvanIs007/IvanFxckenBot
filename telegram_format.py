@@ -10,6 +10,12 @@ TOKEN = re.compile(r"(```[\s\S]*?```|`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<!\
 def telegram_html(text: str) -> str:
     # Telegram HTML has no heading tag; bold is the closest supported format.
     text = HEADER.sub(lambda m: "**" + m.group(1).strip() + "**", text)
+    # Protect underscores inside emoji names from Markdown italic parsing.
+    placeholders=[]
+    def protect(match):
+        placeholders.append(match.group())
+        return "\uE000"+str(len(placeholders)-1)+"\uE001"
+    text=re.sub(r"\[\s*emoji\s*:\s*[a-z0-9_ -]{1,48}\s*\]",protect,text,flags=re.I)
     pieces = []
     pos = 0
     for match in TOKEN.finditer(text):
@@ -27,7 +33,8 @@ def telegram_html(text: str) -> str:
             pieces.append("<i>" + html.escape(value[1:-1]) + "</i>")
         pos = match.end()
     pieces.append(html.escape(text[pos:]))
-    return "".join(pieces)
+    result="".join(pieces)
+    return re.sub(r"\uE000(\d+)\uE001",lambda m:html.escape(placeholders[int(m.group(1))]) if int(m.group(1))<len(placeholders) else m.group(),result)
 
 
 def chunks(text: str, size: int = 3000):

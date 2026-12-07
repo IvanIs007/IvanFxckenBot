@@ -5,7 +5,7 @@ import prompt_editor
 
 LABELS={
     "global":"🌐 Общий системный промпт",
-    "identity":"🎭 Системный промпт Исакова",
+    "identity":"🎭 Системный промпт IvanFucken AI",
     "model":"🧠 Промпт модели",
 }
 TEMPLATES={

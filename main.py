@@ -162,15 +162,6 @@ if DEFAULT_MODEL not in {item["model"] for item in MODEL_OPTIONS.values()}:
     DEFAULT_MODEL = MODEL_OPTIONS.get("deepseek", next(iter(MODEL_OPTIONS.values())))["model"]
 
 RP_MODEL_OPTIONS = {
-    "qwen_roleplay": {
-        "title": "🎭 Qwen Roleplay 8B · локальная (стиль из OpenRouter)",
-        "model": "local/roleplay",
-        "input_per_m": 0.0,
-        "output_per_m": 0.0,
-        "context_tokens": 8192,
-        "memory_budget_tokens": 4800,
-        "local_style": True,
-    },
     "deepseek_rp": {
         "title": "💚 DeepSeek V4.1 Flash — очень длинная память",
         "model": "deepseek/deepseek-v4.1-flash-1017",
@@ -179,31 +170,9 @@ RP_MODEL_OPTIONS = {
         "context_tokens": 1_048_576,
         "memory_budget_tokens": 350_000,
     },
-    "cydonia": {
-        "title": "🔥 Cydonia 24B V4.1 — RP / creative",
-        "model": "thedrummer/cydonia-24b-v4.1",
-        "input_per_m": 0.30,
-        "output_per_m": 0.50,
-        "context_tokens": 131_072,
-        "memory_budget_tokens": 85_000,
-    },
-    "venice": {
-        "title": "🔓 Venice Uncensored — минимум фильтров",
-        "model": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
-        "input_per_m": 0.20,
-        "output_per_m": 0.90,
-        "context_tokens": 128_000,
-        "memory_budget_tokens": 82_000,
-    },
-    "euryale": {
-        "title": "✍️ Euryale 70B v2.2 — литературный RP",
-        "model": "sao10k/l3.1-euryale-70b",
-        "input_per_m": 0.85,
-        "output_per_m": 0.85,
-        "context_tokens": 131_072,
-        "memory_budget_tokens": 85_000,
-    },
 }
+
+LEGACY_RP_MODELS = {"local/roleplay", "thedrummer/cydonia-24b-v4.1", "cognitivecomputations/dolphin-mistral-24b-venice-edition", "sao10k/l3.1-euryale-70b"}
 
 SYSTEM_PROMPT = (
     "Ты личный ИИ-ассистент пользователя. "
@@ -349,6 +318,8 @@ def default_chat_model(uid):
     return DEFAULT_MODEL if user_has_model(uid,DEFAULT_MODEL) else "openrouter/free"
 
 def valid_dialog_model(uid, model):
+    if model in LEGACY_RP_MODELS:
+        model=RP_MODEL_OPTIONS["deepseek_rp"]["model"]
     return model if model in {item["model"] for item in MODEL_OPTIONS.values()} | {item["model"] for item in RP_MODEL_OPTIONS.values()} and user_has_model(uid,model) else default_chat_model(uid)
 
 def dialog_model(uid, name):
@@ -734,13 +705,13 @@ async def install_bot_commands() -> None:
         logger.exception("Could not activate command menu button")
 
     await bot.set_my_description(
-        "Исаков AI — личный Telegram-ассистент на локальном сервере ASUS. "
+        "IvanFucken AI — личный Telegram-ассистент на локальном сервере ASUS. "
         "Работает в Docker: Qwen через Ollama, PostgreSQL для истории диалогов "
         "и OpenRouter для облачных моделей и дополнительных функций. "
         "Для доступа к моделям требуется ключ администратора."
     )
     await bot.set_my_short_description(
-        "Исаков AI · локальный сервер ASUS · Qwen/Ollama + OpenRouter"
+        "IvanFucken AI · локальный сервер ASUS · Qwen/Ollama + OpenRouter"
     )
     logger.info(
         "Synchronized %d Telegram commands across %d scopes for %d users",
@@ -1450,6 +1421,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                 image_row["observation"], text,
                 original_question=image_row["original_question"],
                 refinements=visual_memory.recent_refinements(prior_history),
+                user_id=user_id,dialog=name,model_id=model_id,
             )
             history.append({"role": "assistant", "content": result})
             history[:] = history[-MAX_HISTORY_MESSAGES:]
@@ -1457,7 +1429,7 @@ async def process_prompt(message: Message, user_id: int, text: str) -> None:
                 await status.delete()
             except Exception:
                 logger.warning("Cannot delete visual followup status")
-            await send_long(message, result)
+            await send_long(message, result,premium=True)
         except Exception as exc:
             logger.exception("Visual followup reasoning failed")
             if history and history[-1].get("role") == "user":
@@ -2053,12 +2025,15 @@ async def send_long(message: Message, text: str, premium: bool = False) -> None:
     for part in telegram_format.chunks(text):
         try:
             rendered = telegram_format.telegram_html(part)
-            if premium:
-                rendered = await personality.render_emoji(rendered)
-            await message.answer(rendered, parse_mode="HTML")
+            rendered = await personality.render_emoji(rendered,custom=premium)
+            try:
+                await message.answer(rendered, parse_mode="HTML")
+            except Exception:
+                logger.warning("Custom emoji/HTML rejected; retrying with Unicode emoji")
+                await message.answer(await personality.render_emoji(telegram_format.telegram_html(part),custom=False),parse_mode="HTML")
         except Exception:
             logger.exception("Telegram HTML formatting failed; sending plain text")
-            await message.answer(await personality.plain_emoji(part) if premium else part)
+            await message.answer(await personality.plain_emoji(part),parse_mode=None)
 
 
 
@@ -2254,7 +2229,7 @@ async def start_handler(message: Message) -> None:
     ensure_user(user_id)
     activate_dialog(user_id,active_dialog[user_id])
     await personality.template(message, "owner_greeting" if is_owner(user_id) else "guest_greeting",
-        "🏠 Исаков AI · локальный сервер ASUS\n"
+        "🏠 IvanFucken AI · локальный сервер ASUS\n"
         "Docker + Ollama/Qwen + PostgreSQL; облачные модели через OpenRouter.\n\n"
         f"Активный диалог: {active_dialog[user_id]}\n"
         f"Модель: {model_title(selected_model[user_id])}\n"
@@ -3309,7 +3284,7 @@ async def voice_info_handler(message: Message) -> None:
     ensure_user(uid)
     current=await voice_output.mode(uid,active_dialog[uid])
     await message.answer(
-        "🎙 Голос Исакова · Fish Audio S3 Pro Free\n\n"
+        "🎙 Голос IvanFucken AI · Fish Audio S3 Pro Free\n\n"
         "Режим: "+("голос" if current=="voice" else "текст")+"\n"
         "Отправляй текст или голосовые. Ответы озвучиваются через OpenRouter, если выбран голос. "
         "Длинные ответы, код и документы остаются текстом. "
@@ -3387,16 +3362,21 @@ async def download_attachment(file_id: str, size: int | None) -> bytes:
 async def reason_about_visual_observation(
     observation: str, question: str, original_question: str = "",
     refinements: list[str] | None = None,
+    *, user_id: int, dialog: str, model_id: str,
 ) -> str:
-    """Reason over independent visual evidence, not the last AI conclusion."""
+    """Use selected chat model over independently extracted visual evidence."""
     prompt = visual_memory.reasoning_request(
         observation, question, original_question, refinements,
     )
+    if not user_has_model(user_id,model_id):
+        raise RuntimeError("Нет доступа к выбранной модели.")
+    system=await personality.compose(SYSTEM_PROMPT,user_id,dialog,model_id,bool(roleplay_config(model_id)))
+    system += "\n\n"+visual_memory.REASONING_SYSTEM
     result = await asyncio.wait_for(
         ask_ai(
             [{"role": "user", "content": prompt}],
-            "local/balanced",
-            system_prompt=visual_memory.REASONING_SYSTEM,
+            model_id,
+            system_prompt=system,
             max_tokens=850,
             allow_cloud_fallback=False,
         ),
@@ -3410,6 +3390,8 @@ async def reason_about_visual_observation(
 async def respond_to_image(message: Message, user_id: int,
                            data: bytes, caption: str = "") -> None:
     """Observe the image before answering, keeping evidence per dialog."""
+    key=active_dialog[user_id]
+    model_id=selected_model[user_id]
     question = (caption or "").strip()
     observation_question = visual_memory.observation_focus(question)
     status = await personality.template(message, "vision", "🔍 Анализирую изображение локально…")
@@ -3423,7 +3405,9 @@ async def respond_to_image(message: Message, user_id: int,
         )
         if not observation.strip():
             raise RuntimeError("Визуальная модель не выделила наблюдений.")
-        key = active_dialog[user_id]
+        if key not in dialogs.get(user_id,{}):
+            await status.edit_text("Диалог был удалён во время анализа.")
+            return
         # Persist only extracted facts, not raw image bytes or inferred answers.
         # If storage fails, still deliver the result of this request.
         try:
@@ -3436,19 +3420,20 @@ async def respond_to_image(message: Message, user_id: int,
             "Visual observation ready model=%s chars=%s",
             VISION_MODEL, len(observation),
         )
-        answer = observation
-        if question:
-            try:
-                answer = await reason_about_visual_observation(
-                    observation, question, original_question=question,
-                )
-            except Exception:
-                logger.exception("Visual reasoning failed; using observation")
-                answer = (
-                    "Не удалось сформировать точный ответ на вопрос, "
-                    "но на изображении удалось распознать следующее:\n\n"
-                    + observation
-                )
+        try:
+            await status.edit_text("🔍 Фото распознано. "+short_model(model_id)+" формирует ответ…")
+        except Exception:
+            logger.debug("Cannot update vision status")
+        try:
+            answer = await reason_about_visual_observation(
+                observation, question or visual_memory.DEFAULT_IMAGE_QUESTION,
+                original_question=question,user_id=user_id,dialog=key,model_id=model_id,
+            )
+        except Exception:
+            logger.exception("Selected visual reasoning model failed")
+            answer = "Выбранная модель не смогла обработать наблюдения. Локальное описание:\n\n"+observation
+        if key not in dialogs.get(user_id,{}):
+            return
         history = dialogs[user_id][key]
         history.extend([
             {"role": "user", "content": (
@@ -3461,7 +3446,7 @@ async def respond_to_image(message: Message, user_id: int,
             await status.delete()
         except Exception:
             logger.warning("Cannot remove photo status; sending result anyway")
-        await send_long(message, answer)
+        await send_long(message, answer,premium=True)
     except Exception as exc:
         logger.exception("Photo vision inference failed")
         try:
@@ -3938,12 +3923,12 @@ async def pe_show(message, uid, category, draft=None):
 admin_drafts = {}
 
 def admin_home_text():
-    return "🔐 ИСАКОВ · УПРАВЛЕНИЕ\n\nЛичность, модели, гостевые ключи и интерфейс.\nВыбери раздел."
+    return "🔐 IVANFUCKEN AI · УПРАВЛЕНИЕ\n\nЛичность, модели, гостевые ключи и интерфейс.\nВыбери раздел."
 
 def admin_personality_keyboard():
     return pe_keyboard([
         ("🌐 Общий системный промпт","adm_open:global"),
-        ("🎭 Системный промпт Исакова","adm_open:identity"),
+        ("🎭 Системный промпт IvanFucken AI","adm_open:identity"),
         ("🧠 Промпты всех моделей","adm_models"),
         ("📖 Профили личности","pers_profiles"),
         ("‹ Админ-панель","adm_home"),
