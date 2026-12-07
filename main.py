@@ -24,6 +24,7 @@ import prompt_editor
 import admin_ui
 import voice_output
 import reply_intent
+import guest_welcome
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
@@ -2274,6 +2275,8 @@ async def start_handler(message: Message) -> None:
         return
 
     if not is_allowed(user_id):
+        if message.chat.type=="private" and not message.from_user.is_bot:
+            await guest_welcome.send_once(message,user_id,OPENROUTER_API_KEY)
         await personality.template(message, "guest_locked",
             "🔒 Доступ к моделям закрыт.\n\n"
             "Нажми «🔑 Ввести ключ доступа» и отправь ключ, который выдал администратор.",

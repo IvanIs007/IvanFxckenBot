@@ -21,6 +21,13 @@ async def connect():
     )
     async with pool.acquire() as con:
         await con.execute("""CREATE TABLE IF NOT EXISTS guest_keys (id BIGSERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, redeemed_by BIGINT, revoked BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS guest_welcome_claims (
+            telegram_user_id BIGINT PRIMARY KEY, claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        await con.execute("""CREATE TABLE IF NOT EXISTS guest_welcome_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), file_id TEXT, attempted_at TIMESTAMPTZ
+        )""")
+        await con.execute("INSERT INTO guest_welcome_state(id) VALUES(1) ON CONFLICT DO NOTHING")
         await con.execute("""CREATE TABLE IF NOT EXISTS telegram_profiles (
             telegram_user_id BIGINT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
             username TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -922,3 +929,31 @@ async def delete_dialog_context(uid,name):
             for table in reversed(DIALOG_CONTEXT_TABLES):
                 await con.execute(f"DELETE FROM {table} WHERE owner_id=$1 AND dialog_key=$2",uid,name)
             await con.execute("DELETE FROM personality_settings WHERE owner_id=$1 AND scope=$2",uid,"dialog:"+name)
+
+
+async def claim_guest_welcome(uid,limit=100):
+    """Atomically reserve one welcome per new account; fail closed at the cap."""
+    if pool is None or limit<=0:
+        return False
+    async with pool.acquire() as con:
+        async with con.transaction():
+            await con.fetchval("SELECT id FROM guest_welcome_state WHERE id=1 FOR UPDATE")
+            if await con.fetchval("SELECT EXISTS(SELECT 1 FROM guest_keys WHERE redeemed_by=$1)",uid):
+                return False
+            if await con.fetchval("SELECT COUNT(*) FROM guest_welcome_claims")>=limit:
+                return False
+            return await con.fetchval("""INSERT INTO guest_welcome_claims(telegram_user_id)
+                VALUES($1) ON CONFLICT DO NOTHING RETURNING telegram_user_id""",uid) is not None
+
+async def welcome_voice_file():
+    return await pool.fetchval("SELECT file_id FROM guest_welcome_state WHERE id=1")
+
+async def reserve_welcome_generation():
+    # Bound provider calls even when the provider is broken or the bot restarts.
+    return await pool.fetchval("""UPDATE guest_welcome_state SET attempted_at=NOW()
+        WHERE id=1 AND file_id IS NULL AND (attempted_at IS NULL OR attempted_at<NOW()-INTERVAL '1 hour')
+        RETURNING id""") is not None
+
+async def save_welcome_voice_file(file_id):
+    await pool.execute("UPDATE guest_welcome_state SET file_id=$1 WHERE id=1",file_id)
+
